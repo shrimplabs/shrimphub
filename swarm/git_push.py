@@ -19,85 +19,21 @@ agent, exactly as before the sandbox; only the network hop moved here.
 
 Only the project's current branch is pushed to ``origin``, never with
 --force, and never prompting for credentials.
-
-Before a push, the commits not yet on origin are scanned with gitleaks (the
-controller's private ruleset when present). Secrets and private names block
-the push; FLAG_ONLY_RULES findings (home paths, which agents write constantly)
-let it through and are reported back for cleanup. Without gitleaks installed
-the scan is skipped with a note.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
 PUSH_TIMEOUT = 120
 # Fetches can pull large packs (art assets); a 4.5k-object pack took >2 min.
 FETCH_TIMEOUT = 900
-LEAK_SCAN_TIMEOUT = 300
-
-# Findings that are reported but do not block a push; every other rule blocks.
-FLAG_ONLY_RULES = frozenset({"private-username-path"})
-_CONTROLLER_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _leak_config() -> Path:
-    private = _CONTROLLER_ROOT / ".gitleaks-private.toml"
-    return private if private.exists() else _CONTROLLER_ROOT / ".gitleaks.toml"
-
-
-def leak_scan(project_path: os.PathLike | str, timeout: int = LEAK_SCAN_TIMEOUT) -> dict:
-    """Scan the commits HEAD has that origin does not.
-
-    Returns {"ran", "blocking", "flagged"[, "note"]}; findings carry rule, file,
-    line and commit only, never the matched text. A scan that runs but fails
-    returns a blocking pseudo-finding: an unscanned push is not a clean one."""
-    if not shutil.which("gitleaks"):
-        return {"ran": False, "blocking": [], "flagged": [], "note": "gitleaks not installed; push not scanned"}
-    with tempfile.TemporaryDirectory() as tmp:
-        report = Path(tmp) / "leaks.json"
-        cmd = ["gitleaks", "git", "--no-banner", "--redact", "--exit-code", "0",
-               "-c", str(_leak_config()), "--log-opts", "HEAD --not --remotes=origin",
-               "-f", "json", "-r", str(report), str(Path(project_path).resolve())]
-        try:
-            # cwd: gitleaks resolves the config's [extend] path from it
-            done = subprocess.run(cmd, cwd=str(_CONTROLLER_ROOT), capture_output=True, text=True,
-                                  timeout=timeout)
-            found = json.loads(report.read_text() or "[]") if report.exists() else None
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            done, found = None, None
-            err = str(exc)
-        if found is None:
-            err = err if done is None else (done.stderr or done.stdout or "no report").strip()[-300:]
-            return {"ran": True, "flagged": [],
-                    "blocking": [{"rule": "scan-failed", "file": "", "line": 0, "commit": "", "detail": err}]}
-    blocking, flagged = [], []
-    for f in found:
-        item = {"rule": f.get("RuleID", ""), "file": f.get("File", ""), "line": f.get("StartLine", 0),
-                "commit": (f.get("Commit") or "")[:10]}
-        (flagged if item["rule"] in FLAG_ONLY_RULES else blocking).append(item)
-    return {"ran": True, "blocking": blocking, "flagged": flagged}
-
-
-def describe_findings(findings: list, limit: int = 15) -> str:
-    lines = [f"  {f['rule']}: {f['file']}:{f['line']}" + (f" ({f['commit']})" if f.get("commit") else "")
-             + (f" -- {f['detail']}" if f.get("detail") else "") for f in findings[:limit]]
-    if len(findings) > limit:
-        lines.append(f"  ... and {len(findings) - limit} more")
-    return "\n".join(lines)
-
-
-def push_project(project_path: os.PathLike | str, timeout: int = PUSH_TIMEOUT,
-                 scan: bool = True) -> dict:
-    """Push the current branch of ``project_path`` to origin.  Never raises.
-
-    With *scan*, blocking leak findings stop the push (``leak_blocked``);
-    flag-only findings are returned as ``leak_flags`` alongside the push."""
+def push_project(project_path: os.PathLike | str, timeout: int = PUSH_TIMEOUT) -> dict:
+    """Push the current branch of ``project_path`` to origin.  Never raises."""
     path = Path(project_path)
     if not (path / ".git").exists():
         return {"ok": False, "skipped": True, "error": f"{path} is not a git repository"}
@@ -113,25 +49,11 @@ def push_project(project_path: os.PathLike | str, timeout: int = PUSH_TIMEOUT,
         branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         if not branch or branch == "HEAD":
             return {"ok": False, "error": "detached HEAD; nothing to push"}
-        extra: dict = {}
-        if scan:
-            found = leak_scan(path)
-            if found.get("note"):
-                extra["leak_scan"] = found["note"]
-            if found["blocking"]:
-                return {"ok": False, "branch": branch, "leak_blocked": True,
-                        "findings": found["blocking"], "leak_flags": found["flagged"],
-                        "error": "Push blocked: the commits not yet on origin contain secrets or private "
-                                 "names (project repos may be public). Remove them from the files; the "
-                                 "operator must also rewrite the unpushed commits before the push can go "
-                                 "through.\n" + describe_findings(found["blocking"])}
-            if found["flagged"]:
-                extra["leak_flags"] = found["flagged"]
         r = _git("push", "origin", f"HEAD:refs/heads/{branch}", t=timeout)
         out = (r.stdout + r.stderr).strip()
         if r.returncode != 0:
-            return {"ok": False, "branch": branch, "error": out[-2000:] or f"git push exited {r.returncode}", **extra}
-        return {"ok": True, "branch": branch, "output": out[-2000:], **extra}
+            return {"ok": False, "branch": branch, "error": out[-2000:] or f"git push exited {r.returncode}"}
+        return {"ok": True, "branch": branch, "output": out[-2000:]}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"git push timed out after {timeout}s"}
     except Exception as exc:

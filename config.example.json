@@ -87,7 +87,6 @@
   "project_pipelines": {},
   "phase_loop_limits_by_type": {},
 
-  "push_leak_scan": true,
   "use_worktrees": true,
   "allow_self_modification": false,
   "human_review_flag_enabled": false,

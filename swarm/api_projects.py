@@ -627,7 +627,7 @@ def register_routes(app, project_registry, workspace, task_source, orchestrator,
         if uproject is None or not host:
             return jsonify({"ok": False, "fallback_local": True, "error": "no remote Unreal worker for this project"}), 200
         if not _remote.is_available(host):
-            return jsonify({"ok": False, "fallback_local": True, "error": "the remote build worker is unreachable"}), 200
+            return jsonify({"ok": False, "fallback_local": True, "error": f"worker {host} unreachable"}), 200
         state_port, harness_port = _qt._find_free_port_pair(project_key=str(project_path) + ":remote")
         from swarm import unreal_timing as _timing
 
@@ -677,7 +677,7 @@ def register_routes(app, project_registry, workspace, task_source, orchestrator,
         from swarm.git_push import push_project
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", project_name or ""):
             return jsonify({"ok": False, "error": "invalid project name"}), 400
-        result = push_project(workspace / project_name, scan=config.get("push_leak_scan", True))
+        result = push_project(workspace / project_name)
         print(f"[Push] {project_name}: {'ok' if result.get('ok') else result.get('error', '')[:200]}")
         return jsonify(result), 200
 

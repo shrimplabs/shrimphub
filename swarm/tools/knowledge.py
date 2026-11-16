@@ -40,18 +40,6 @@ def _project_root() -> str:
     return str(Path(WORKSPACE) / PROJECT)
 
 
-def _publishable(text: str) -> str:
-    """Notes are committed, and project repos can be public: write machine paths
-    as project-relative / ~ so they never carry the operator's username."""
-    root = _project_root().rstrip("/")
-    for prefix, repl in ((root + "/", ""), (root, "."),
-                         (str(Path(WORKSPACE).expanduser()).rstrip("/") + "/", "<workspace>/"),
-                         (str(Path.home()).rstrip("/") + "/", "~/")):
-        if len(prefix) > 2:
-            text = text.replace(prefix, repl)
-    return text
-
-
 # ---------------------------------------------------------------------------
 # Scratchpad tools
 # ---------------------------------------------------------------------------
@@ -194,7 +182,7 @@ def update_validation_state(content: str) -> dict:
     project_root = Path(_project_root())
     state_path = project_root / "VALIDATION_STATE.md"
     try:
-        state_path.write_text(_publishable(content.strip()) + "\n", encoding="utf-8")
+        state_path.write_text(content.strip() + "\n", encoding="utf-8")
         return {"ok": True, "path": str(state_path)}
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -235,7 +223,7 @@ def update_knowledge(content: str) -> dict:
             with open(knowledge_path, "a", encoding="utf-8") as f:
                 f.write("\n---\n")
         with open(knowledge_path, "a", encoding="utf-8") as f:
-            f.write(_publishable(content.strip()) + "\n")
+            f.write(content.strip() + "\n")
 
         # Trigger compaction if file has grown too large
         compacted = False

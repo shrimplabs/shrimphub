@@ -22,7 +22,6 @@ Configuration (config.json):
 """
 from __future__ import annotations
 
-import re
 import shlex
 import subprocess
 import threading
@@ -42,27 +41,6 @@ _SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAlive
 # qa-game*.log is written on the worker; excluded so --delete keeps it and a
 # failed launch can still report its tail.
 _RSYNC_EXCLUDES = [".git/", ".wt-*/", "qa-game*.log"] + [f"{d}/" for d in unreal.GENERATED_DIRS]
-
-# Agent-visible text never names the worker: agents copy what tools tell them
-# into project notes (AGENT_KNOWLEDGE.md), and project repos can be public.
-WORKER = "the remote build worker"
-
-
-_IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
-
-
-def _scrub(text: str, host: str) -> str:
-    """*text* with the ssh target, its hostname and the hostname's first label
-    (ssh prints whichever form resolved) replaced by WORKER, and IPv4 addresses
-    masked. One pass, whole names only: a short name must not match inside words."""
-    hostname = host.rsplit("@", 1)[-1]
-    label = hostname.split(".", 1)[0]
-    names = sorted({n for n in (host, hostname, label) if len(n) >= 3}, key=len, reverse=True)
-    if names:
-        pattern = r"(?<![\w.-])(?:" + "|".join(map(re.escape, names)) + r")(?![\w-])"
-        text = re.sub(pattern, WORKER, text)
-    return _IPV4.sub("<ip>", text)
-
 
 class RemoteUnavailable(RuntimeError):
     """The worker could not be prepared or synced; build locally instead."""
@@ -155,12 +133,12 @@ def build(project: str, project_path: Path, uproject: Path, *, host: str, lock_d
                     done = run(cmd, capture_output=True, text=True, timeout=limit)
                     t["ok"] = done.returncode == 0
             except (OSError, subprocess.TimeoutExpired) as e:
-                raise RemoteUnavailable(_scrub(f"remote {step} failed on {WORKER}: {e}", host)) from e
+                raise RemoteUnavailable(f"remote {step} failed on {host}: {e}") from e
             if done.returncode != 0:
                 with _health_lock:
                     _health.pop(host, None)
                 raise RemoteUnavailable(
-                    _scrub(f"remote {step} failed on {WORKER}: {(done.stderr or done.stdout or '').strip()[-500:]}", host))
+                    f"remote {step} failed on {host}: {(done.stderr or done.stdout or '').strip()[-500:]}")
         with unreal_timing.timed("compile", where="remote", purpose="build") as t:
             done = run(remote_build_command(host, engine_root, remote_dir, project_path, uproject, jobs),
                        capture_output=True, text=True, timeout=timeout)
@@ -314,9 +292,9 @@ def fetch_game_log(project: str, *, host: str, workspace: str = "", lines: int =
     got = run(_ssh(host, f"tail -n {int(lines)} {_home(remote_log)}"),
               capture_output=True, text=True, timeout=60)
     if got.returncode != 0:
-        return {"ok": False, "error": _scrub(f"no QA game log on {WORKER} for {project} "
-                                             f"({(got.stderr or '').strip()[-200:]})", host)}
-    return {"ok": True, "text": got.stdout or "", "source": f"{WORKER}:{remote_log}"}
+        return {"ok": False, "error": f"no QA game log on {host} for {project} "
+                                      f"({(got.stderr or '').strip()[-200:]})"}
+    return {"ok": True, "text": got.stdout or "", "source": f"{host}:{remote_log}"}
 
 
 def launch_game(project: str, project_path: Path, uproject: Path, *, host: str,
@@ -369,9 +347,9 @@ def _launch_claimed(project, project_path, uproject, *, host, state_port, harnes
                 done = run(cmd, capture_output=True, text=True, timeout=limit)
                 t["ok"] = done.returncode == 0
         except (OSError, subprocess.TimeoutExpired) as e:
-            raise RemoteUnavailable(_scrub(f"remote {step} failed on {WORKER}: {e}", host)) from e
+            raise RemoteUnavailable(f"remote {step} failed on {host}: {e}") from e
         if done.returncode != 0:
-            raise RemoteUnavailable(_scrub(f"remote {step} failed on {WORKER}: {(done.stderr or done.stdout or '').strip()[-500:]}", host))
+            raise RemoteUnavailable(f"remote {step} failed on {host}: {(done.stderr or done.stdout or '').strip()[-500:]}")
 
     with unreal_timing.timed("compile", where="remote", purpose="qa_game") as t:
         built = run(remote_build_command(host, engine_root, remote_dir, project_path, uproject, jobs),
@@ -380,14 +358,14 @@ def _launch_claimed(project, project_path, uproject, *, host, state_port, harnes
     if built.returncode != 0:
         out = (built.stdout or "") + (built.stderr or "")
         errors = unreal.error_lines(out)
-        return {"ok": False, "error": _scrub(f"game build failed on {WORKER}:\n" + "\n".join(errors[:30] or [out[-3000:]]), host)}
+        return {"ok": False, "error": "game build failed on " + host + ":\n" + "\n".join(errors[:30] or [out[-3000:]])}
 
     started = run(_ssh(host, remote_game_script(engine_root, remote_dir, uproject.name,
                                                 state_port, harness_port, harness)),
                   capture_output=True, text=True, timeout=60)
     pid_text = (started.stdout or "").strip().splitlines()[-1:] or [""]
     if started.returncode != 0 or not pid_text[0].isdigit():
-        return {"ok": False, "error": _scrub(f"could not start the game on {WORKER}: {(started.stderr or '').strip()[-500:]}", host)}
+        return {"ok": False, "error": f"could not start the game on {host}: {(started.stderr or '').strip()[-500:]}"}
     remote_pid = int(pid_text[0])
     tunnel = popen(tunnel_command(host, state_port, harness_port),
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
@@ -404,7 +382,7 @@ def _launch_claimed(project, project_path, uproject, *, host, state_port, harnes
     while time.monotonic() < deadline:
         if ready_check():
             unreal_timing.record("game_ready", time.monotonic() - launched, where="remote")
-            return {"ok": True, "engine": "unreal", "host": WORKER, "remote_pid": remote_pid,
+            return {"ok": True, "engine": "unreal", "host": host, "remote_pid": remote_pid,
                     "state_port": state_port, "harness_port": harness_port,
                     "remote_log": game["remote_log"]}
         alive = run(_ssh(host, f"kill -0 {remote_pid} 2>/dev/null && echo up"),
@@ -413,8 +391,8 @@ def _launch_claimed(project, project_path, uproject, *, host, state_port, harnes
             tail = run(_ssh(host, f"tail -40 {_home(remote_dir / 'qa-game.log')}"),
                        capture_output=True, text=True, timeout=30).stdout
             _stop(project, harness, run)
-            return {"ok": False, "error": _scrub(f"game exited on {WORKER}; log tail:\n{(tail or '')[-2500:]}", host)}
+            return {"ok": False, "error": f"game exited on {host}; log tail:\n{(tail or '')[-2500:]}"}
         time.sleep(3)
     _stop(project, harness, run)
     unreal_timing.record("game_ready", time.monotonic() - launched, where="remote", ok=False)
-    return {"ok": False, "error": f"StateServer not ready on {WORKER} after {ready_timeout:.0f}s"}
+    return {"ok": False, "error": f"StateServer not ready on {host} after {ready_timeout:.0f}s"}

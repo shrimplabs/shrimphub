@@ -1141,7 +1141,7 @@ def _build_unreal_remote(project: str, task_id: str, project_path: Path, uprojec
     except _unreal.BuildSlotTimeout as e:
         return True, f"{CONTROLLER_CONFIG_BLOCKER_PREFIX} {e}"
     except subprocess.TimeoutExpired:
-        return True, f"Unreal build on the remote build worker timed out after {timeout}s"
+        return True, f"Unreal build on {host} timed out after {timeout}s"
     print(f"[PostValidation] Unreal build for {project} {task_id} ran on {host}")
     return result
 

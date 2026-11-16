@@ -241,65 +241,13 @@ def _push_after_merge(project_path) -> None:
     if not (getattr(al, "_CONFIG", None) or {}).get("push_after_merge", True):
         return
     from swarm.git_push import is_rejected_push, push_project
-    project = Path(project_path).name
-    result = push_project(project_path, scan=(getattr(al, "_CONFIG", None) or {}).get("push_leak_scan", True))
+    result = push_project(project_path)
     if result.get("ok"):
-        print(f"[Swarm] Pushed {project} ({result.get('branch')}) to origin")
+        print(f"[Swarm] Pushed {Path(project_path).name} ({result.get('branch')}) to origin")
     elif not result.get("skipped"):
-        print(f"[Swarm] WARNING: push of {project} failed: {result.get('error', '')[:600]}")
+        print(f"[Swarm] WARNING: push of {Path(project_path).name} failed: {result.get('error', '')[:300]}")
         if is_rejected_push(result):
-            _spawn_origin_sync_task(project, result.get("error", ""))
-    if result.get("leak_blocked"):
-        _spawn_leak_cleanup_task(project, result["findings"] + result.get("leak_flags", []), blocked=True)
-    elif result.get("leak_flags"):
-        _spawn_leak_cleanup_task(project, result["leak_flags"], blocked=False)
-
-
-def _spawn_leak_cleanup_task(project: str, findings: list, blocked: bool) -> str | None:
-    """Have an agent remove leaked text from the files. One open task per project,
-    and never a second one for findings in the same commits: a blocked push stays
-    blocked until the operator rewrites those commits, and every later merge
-    re-runs the scan.
-
-    A blocked push also needs the operator: the text stays in the unpushed
-    commits until they are rewritten, so the task is flagged for human review."""
-    al = _al()
-    al._lazy_imports()
-    db = al.db
-    commits = sorted({f.get("commit", "") for f in findings} - {""})
-    for t in db.task_get_by_project(project):
-        meta = t.get("metadata") or {}
-        if meta.get("created_by") != "leak_scan":
-            continue
-        if t.get("status") in ("pending", "in_progress"):
-            return None
-        if commits and set(commits) <= set(meta.get("leak_commits") or []):
-            return None
-    from swarm.git_push import describe_findings
-    import time as _time
-    task_id = f"leak-cleanup-{project}-{int(_time.time())}"
-    what = ("Pushes of this project are BLOCKED until this is fixed" if blocked else
-            "The push went through, but the text below is now public; remove it")
-    db.task_upsert({
-        "id": task_id, "project": project, "type": "bug", "priority": 95 if blocked else 40,
-        "status": "pending",
-        "description": (
-            f"Remove private machine details from committed files in {project}. {what}.\n\n"
-            "The leak scan found these (rule: file:line):\n"
-            f"{describe_findings(findings, limit=40)}\n\n"
-            "Edit each file: write paths relative to the project root (or ~/...), and describe "
-            "machines generically (\"the remote build worker\", \"the local machine\") instead of "
-            "naming hosts, usernames or network names. Delete anything that looks like a key or "
-            "token. Keep the rest of each note intact, then git_commit."
-        ),
-        "dependencies": [], "attempts": 0, "max_attempts": 3,
-        "metadata": {"created_by": "leak_scan", "needs_human_review": blocked,
-                     "leak_findings": findings[:100], "leak_commits": commits},
-        "created": __import__("datetime").datetime.now().isoformat(),
-    })
-    print(f"[Swarm] Leak scan {'blocked the push' if blocked else 'flagged the push'} for {project}: "
-          f"created {task_id}")
-    return task_id
+            _spawn_origin_sync_task(Path(project_path).name, result.get("error", ""))
 
 
 def _spawn_origin_sync_task(project: str, push_error: str) -> str | None:

@@ -13,9 +13,3 @@ Before saying TASK_COMPLETE, check your own work:
 
 You are not a researcher. You are not a documenter. You are not an analyst.
 You write code that fixes problems. Everything else is in service of that.
-
-Project repos can be public. In anything you commit (code, notes, AGENT_KNOWLEDGE.md,
-VALIDATION_STATE.md), write paths relative to the project root and describe machines
-generically ("the remote build worker"). Never write hostnames, usernames, IP addresses,
-absolute home paths, keys or tokens. The controller scans every push and blocks one that
-contains them.

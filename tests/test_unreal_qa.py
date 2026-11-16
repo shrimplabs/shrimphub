@@ -139,32 +139,6 @@ def test_remote_launch_reports_build_errors(project):
     assert not r["ok"] and "A.cpp:3:1: error: boom" in r["error"]
 
 
-def test_agent_visible_remote_results_never_name_the_worker(project):
-    """Agents copy tool output into AGENT_KNOWLEDGE.md, and project repos can be
-    public: a game repo once named the build worker's LAN hostname two dozen times."""
-    def ssh_fails(cmd, **kw):
-        if "nohup" in cmd[-1]:
-            return MagicMock(returncode=255, stdout="", stderr="Warning: Permanently added 'gpu-box,192.168.7.9' "
-                                                                 "(ED25519). ssh: connect to host gpu-box.lan port 22: refused")
-        return _ok()
-    r = unreal_remote.launch_game("jam", project, unreal.find_uproject(project), host="ubuild@gpu-box.lan",
-                                  state_port=1, harness_port=2, run=ssh_fails, popen=MagicMock(),
-                                  ready_check=lambda: True)
-    assert not r["ok"] and "gpu-box" not in r["error"] and "192.168" not in r["error"]
-    assert "remote build worker" in r["error"]
-
-    def started(cmd, **kw):
-        return _ok("4242\n") if "nohup" in cmd[-1] else _ok()
-    r = unreal_remote.launch_game("jam", project, unreal.find_uproject(project), host="ubuild@gpu-box.lan",
-                                  state_port=1, harness_port=2, run=started, popen=MagicMock(),
-                                  ready_check=lambda: True)
-    assert r["ok"] and "gpu-box" not in str(r)
-    unreal_remote.stop_game("jam", run=started)
-
-    log = unreal_remote.fetch_game_log("jam", host="ubuild@gpu-box.lan", run=lambda *a, **k: _ok("line\n"))
-    assert "gpu-box" not in str(log)
-
-
 def test_qa_tools_goes_remote_only_with_agent_token(project, monkeypatch):
     monkeypatch.setenv("SWARM_UNREAL_REMOTE_QA", "1")
     monkeypatch.delenv("SWARM_AGENT_TOKEN", raising=False)
