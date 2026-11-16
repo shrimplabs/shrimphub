@@ -1,0 +1,24 @@
+# Unreal build outputs -- never commit
+Binaries/
+Build/
+DerivedDataCache/
+Intermediate/
+Saved/
+Packaged/
+.vs/
+.vscode/
+*.xcworkspace
+*.sln
+*.code-workspace
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+
+# OS
+.DS_Store
+
+# Python bytecode from editor scripts / bot runs
+__pycache__/
+*.pyc
+
+# QA screenshots taken by agents
+qa_screenshots/

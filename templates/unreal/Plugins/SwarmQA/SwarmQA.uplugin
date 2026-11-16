@@ -1,0 +1,22 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Swarm QA",
+	"Description": "StateServer (port 11009) and TestHarness (port 11010) for swarm QA agents and playthrough bots. Same wire protocol as the Godot autoloads (docs/game_test_harness_spec.md). Inactive in Shipping builds.",
+	"Category": "Testing",
+	"CanContainContent": false,
+	"Modules": [
+		{
+			"Name": "SwarmQA",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "EnhancedInput",
+			"Enabled": true
+		}
+	]
+}

@@ -1,0 +1,47 @@
+# Gitleaks configuration for shrimphub / swarm-controller
+# Extends the default secret rules with generic patterns for private
+# infrastructure. Name no private term here: this file is public. Operators keep
+# their own terms in a private config that extends this one (see
+# scripts/push-public.sh).
+# Run: gitleaks dir --config .gitleaks.toml .
+
+title = "swarm-controller gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "lan-mdns-hostname"
+description = "A machine's mDNS/LAN hostname (use config or an env var instead)"
+# Not followed by "(" or ".<word>" (threading.local(), settings.local.json);
+# a hostname ending a sentence, with its full stop, still matches
+regex = '''(?i)\b[a-z0-9][a-z0-9-]*\.(?:local|lan)(?:[^\w(.]|\.(?:[^\w]|$)|$)'''
+tags = ["internal", "hostname"]
+
+
+[[rules]]
+id = "tailscale-tailnet-host"
+description = "A Tailscale MagicDNS name with a real tailnet ID"
+regex = '''(?i)\.tail[0-9a-f]{4,}\.ts\.net\b'''
+tags = ["internal", "network"]
+
+[[allowlists]]
+description = "Safe exceptions"
+paths = [
+    # Gitignored local files that may exist on disk
+    '''(^|/)internal/''',
+    '''(^|/)config\.json$''',
+    '''(^|/)\.env$''',
+    '''(^|/)\.claude/''',
+    # The private ruleset names the private terms (it is never published)
+    '''(^|/)\.gitleaks-private\.toml$''',
+]
+regexes = [
+    # References to env var names are fine; only actual values are secrets
+    '''MINIMAX_API_KEY=\s*$''',
+    '''ANTHROPIC_API_KEY=\s*$''',
+    '''OPENROUTER_API_KEY=\s*$''',
+    '''KIMI_API_KEY=\s*$''',
+    # Made-up hosts in tests and examples
+    '''(?i)^(gpu-box|gitea|fake-webhook|unreachable|example|build-worker|my-mac|my-server|m4-[0-9]+|3070)\.(local|lan)''',
+]
