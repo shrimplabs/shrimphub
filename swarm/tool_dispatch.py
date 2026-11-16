@@ -528,6 +528,13 @@ def _write_scenario_file(a: dict, workspace: Path, project: str) -> dict:
     return {"ok": True, "path": str(abs_path)}
 
 
+def _pruner_cancel_task(args: dict) -> dict:
+    import swarm.agent_runtime as _rt
+    if _rt.TASK_TYPE != "pruner":
+        return {"ok": False, "error": "cancel_task is only available to the pruner agent"}
+    return cancel_task(args.get("task_id", ""), args.get("reason", ""))
+
+
 def _populate_registry():
     """Build _TOOL_REGISTRY from handler functions.  Called once at module load."""
     _TOOL_REGISTRY.clear()
@@ -591,7 +598,7 @@ def _populate_registry():
     _reg("annotate_downstream_tasks", lambda a, ws, p: annotate_downstream_tasks(a.get("findings", ""), a.get("task_ids")), ["findings"])
     _reg("split_task",      lambda a, ws, p: split_task(a.get("task_id", ""), a.get("replacement_tasks", [])),             ["task_id", "replacement_tasks"])
     _reg("prune_task",      lambda a, ws, p: prune_task(a.get("task_id", ""), a.get("reason", "")),                        ["task_id", "reason"])
-    _reg("cancel_task",     lambda a, ws, p: cancel_task(a.get("task_id", ""), a.get("reason", "")) if _rt.TASK_TYPE == "pruner" else {"ok": False, "error": "cancel_task is only available to the pruner agent"}, ["task_id", "reason"])
+    _reg("cancel_task",     lambda a, ws, p: _pruner_cancel_task(a),                                                         ["task_id", "reason"])
     _reg("insert_dependency", lambda a, ws, p: insert_dependency(a.get("from_task_id", ""), a.get("to_task_id", "")),      ["from_task_id", "to_task_id"])
     _reg("set_task_complexity", lambda a, ws, p: set_task_complexity(a.get("task_id", ""), a.get("complexity", ""), a.get("reason", "")), ["task_id", "complexity"])
     _reg("delegate_task_batch", lambda a, ws, p: delegate_task_batch(a.get("children", []), a.get("mode", "integrate"), a.get("project")), ["children"])

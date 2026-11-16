@@ -231,6 +231,18 @@ class TestPullLatestGuard:
 # ---------------------------------------------------------------------------
 
 class TestExecuteTool:
+    def test_cancel_task_is_for_the_pruner_only(self, monkeypatch):
+        from swarm import tool_dispatch
+        cancelled = []
+        monkeypatch.setattr(tool_dispatch, "cancel_task",
+                            lambda task_id, reason: cancelled.append((task_id, reason)) or {"ok": True})
+        call = {"tool": "cancel_task", "args": {"task_id": "t-1", "reason": "duplicate"}}
+        result = rt.execute_tool(call)
+        assert result["ok"] is False and "pruner" in result["error"] and cancelled == []
+        monkeypatch.setattr(rt, "TASK_TYPE", "pruner")
+        assert rt.execute_tool(call) == {"ok": True}
+        assert cancelled == [("t-1", "duplicate")]
+
     def test_dispatches_list_files(self):
         result = rt.execute_tool({"tool": "list_files", "args": {"path": "."}})
         assert result.get("ok") is True

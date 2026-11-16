@@ -188,6 +188,22 @@ class TestChatActions:
         assert r.status_code == 200
         assert orch.AUTO_MODE is True
 
+    def test_set_auto_mode_reports_success_and_later_actions_still_run(self, client):
+        db.project_upsert({"name": "p-after"})
+        llm_text = _action_text({"type": "set_auto_mode", "enabled": False}) + _action_text({
+            "type": "create_task", "project": "p-after", "task_type": "feature",
+            "description": "runs after the auto-mode action", "priority": 50,
+        })
+
+        with patch("swarm.api_chat.requests.post", return_value=_mock_llm_response(llm_text)):
+            r = _post_chat(client, "disable auto mode, then add a task")
+
+        reply = r.get_json()["response"]
+        assert "Action execution error" not in reply
+        assert "set_auto_mode: auto mode disabled" in reply
+        assert "runs after the auto-mode action" in [
+            t["description"] for t in db.task_get_all() if t["project"] == "p-after"]
+
     def test_actions_taken_returned_in_response(self, client):
         db.project_upsert({"name": "p2"})
 
