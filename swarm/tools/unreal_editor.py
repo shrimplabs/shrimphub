@@ -437,7 +437,8 @@ def unreal_editor_tools(toolset: str = "") -> dict:
 def unreal_editor(toolset: str, tool: str, arguments=None, assets=None) -> dict:
     """Call one tool on this agent's live editor."""
     import swarm.agent_runtime as _rt
-    from swarm.tools.unreal_assets import asset_file, changed_assets, lock_assets
+    from swarm.tools.unreal_assets import (asset_file, changed_assets, lock_assets,
+                                           sync_assets_with_main, synced_note)
 
     if not toolset_allowed(toolset):
         return {"ok": False, "error": f"Toolset '{toolset}' is not available to agents. "
@@ -459,6 +460,7 @@ def unreal_editor(toolset: str, tool: str, arguments=None, assets=None) -> dict:
     if failed:
         return failed
     declared = _declared
+    sync_note = ""
     if assets:
         files, bad = [], []
         for asset in assets:
@@ -470,6 +472,17 @@ def unreal_editor(toolset: str, tool: str, arguments=None, assets=None) -> dict:
         if locked:
             return locked
         declared.update(files)
+        synced = sync_assets_with_main(root, files)
+        if synced and "error" in synced:
+            return synced
+        if synced:
+            # The running editor has the old copies (and old binaries) loaded.
+            stop()
+            failed, root, _project = _ready()
+            if failed:
+                return failed
+            sync_note = synced_note(synced) + (" Your editor was restarted to load them: anything you had "
+                                               "not saved was discarded, and levels must be loaded again.")
 
     before = changed_assets(root)
     started = time.monotonic()
@@ -495,5 +508,7 @@ def unreal_editor(toolset: str, tool: str, arguments=None, assets=None) -> dict:
     if not reading and not assets and not undeclared and ok:
         result["note"] = ("This tool can change assets. Declare every asset it touches in 'assets' "
                           "before saving, or the save will fail.")
+    if sync_note:
+        result["note"] = sync_note
     result["result"] = text[-8000:] if len(text) > 8000 else text
     return result

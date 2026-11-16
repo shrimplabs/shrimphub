@@ -282,3 +282,27 @@ def test_an_editor_that_never_finishes_loading_fails_the_start(project, monkeypa
     result = ue.unreal_editor(SCENE, "get_current_level", {})
     assert not result["ok"] and "did not start its MCP server" in result["error"]
     assert not (project / "early_request").exists()
+
+
+def test_a_stale_asset_is_merged_in_and_the_editor_restarted_before_the_edit(project, tmp_path, monkeypatch):
+    """The live editor has the worktree's old copy loaded; saving it over a
+    newer copy from main would be a binary conflict at merge."""
+    def git(cwd, *args):
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *args], cwd=cwd, check=True,
+                       capture_output=True)
+    wt = tmp_path / ".wt-jam-agent1"
+    git(project, "worktree", "add", "-q", str(wt), "-b", "agent/agent1")
+    (project / "Content" / "Hero.uasset").write_bytes(b"\x00hero+armour")
+    git(project, "commit", "-qam", "armour")
+    monkeypatch.setattr("swarm.tools._shared._project_root", lambda: str(wt))
+    first = ue.unreal_editor("editor_toolset.toolsets.scene.SceneTools", "get_current_level", {})
+    pid = json.loads(first["result"])["returnValue"]["pid"]
+
+    with patch("swarm.runtime_helpers._lock_project_file", return_value={"ok": True}):
+        result = ue.unreal_editor("editor_toolset.toolsets.scene.SceneTools", "find_actors",
+                                  {"name": ""}, assets=["/Game/Hero"])
+
+    assert result["ok"], result
+    assert (wt / "Content" / "Hero.uasset").read_bytes() == b"\x00hero+armour"
+    assert json.loads(result["result"])["returnValue"]["pid"] != pid
+    assert "restarted" in result["note"] and "Content/Hero.uasset" in result["note"]

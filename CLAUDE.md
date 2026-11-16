@@ -331,6 +331,12 @@ Godot requires `.godot/global_script_class_cache.cfg` to resolve `class_name` ty
 
 Fix: `_create_worktree()` and `_post_task_validation_in_worktree()` both copy `.godot/` from the main project path into the worktree if it exists and isn't already there.
 
+### Binary assets: sync before edit
+
+A file lock stops two agents editing a `.umap`/`.uasset` at the same time. It does not stop a worktree that branched before another task's edit merged from holding the old copy, and an edit of that copy is a binary conflict at merge. So `unreal_edit_assets` and `unreal_editor` call `sync_assets_with_main()` (`swarm/tools/unreal_assets.py`) right after taking the locks: when main's copy of a locked asset is newer than the one the branch started from, main is merged into the worktree first (the live editor is restarted to load it) and the result carries a `note` saying so. If the branch has changed that asset too, or the merge conflicts elsewhere, nothing is edited and the agent gets the steps (merge main, take the project's copy, re-run its generator script) -- the same recipe as the MERGE CONFLICT retry block. An agent's own merge in progress is left alone.
+
+Known gap: locks are released when the agent exits, before its branch is validated and merged, so a second agent can still take the lock in that window and edit the pre-merge copy. That case is caught at merge time by the MERGE CONFLICT retry.
+
 ### Integrity diagnostics
 
 `swarm/integrity.py` provides real-time task authority validation. The monitor thread periodically checks:

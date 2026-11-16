@@ -305,3 +305,149 @@ def test_navigation_command_is_in_the_swarmqa_template():
     src = (root / "Private/SwarmQASubsystem.cpp").read_text()
     assert 'Command == TEXT("navigation")' in src and "GetNumActiveTiles" in src
     assert '"NavigationSystem", "AIModule"' in (root / "SwarmQA.Build.cs").read_text()
+
+
+# -- An asset is brought up to the project's head before it is edited ---------
+
+def _git(cwd, *args):
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def _commit(cwd, files: dict, message="change"):
+    for rel, data in files.items():
+        (cwd / rel).parent.mkdir(parents=True, exist_ok=True)
+        (cwd / rel).write_bytes(data)
+    _git(cwd, "add", "-A")
+    assert _git(cwd, "commit", "-qm", message)[0] == 0
+    return _git(cwd, "rev-parse", "HEAD")[1]
+
+
+ARENA = "Content/Maps/Arena.umap"
+
+
+@pytest.fixture
+def worktree(project, tmp_path, monkeypatch):
+    """The agent's worktree of *project*, branched before main moves on."""
+    _git(project, "config", "user.email", "t@t")
+    _git(project, "config", "user.name", "t")
+    _commit(project, {"Source/Notes.txt": b"one\n"}, "notes")
+    wt = tmp_path / ".wt-jam-agent1"
+    assert _git(project, "worktree", "add", "-q", str(wt), "-b", "agent/agent1")[0] == 0
+    monkeypatch.setattr("swarm.tools._shared._project_root", lambda: str(wt))
+    return wt
+
+
+def _edit(wt, assets=(ARENA,), seen=None):
+    """Run unreal_edit_assets with a fake editor that appends to each asset;
+    *seen* collects what each asset held when the editor opened it."""
+    real_run = subprocess.run
+
+    def fake(cmd, *a, **k):
+        if cmd and str(cmd[0]).endswith("UnrealEditor-Cmd"):
+            for rel in assets:
+                if seen is not None:
+                    seen[rel] = (wt / rel).read_bytes()
+                (wt / rel).write_bytes((wt / rel).read_bytes() + b"+night-lighting")
+            return MagicMock(returncode=0, stdout=None, stderr=None)
+        return real_run(cmd, *a, **k)
+
+    with patch("swarm.runtime_helpers._lock_project_file", return_value={"ok": True}), \
+         patch("subprocess.run", side_effect=fake) as run:
+        result = ua.unreal_edit_assets("import unreal", list(assets))
+    editor_ran = any(str(c.args[0][0]).endswith("UnrealEditor-Cmd") for c in run.call_args_list)
+    return result, editor_ran
+
+
+def test_an_asset_main_has_since_changed_is_merged_in_before_the_edit(project, worktree):
+    """lantern-keeper t40 (2026-11-04): the lock was free, but the worktree held
+    the map from before another task's edit merged, and its own merge then
+    conflicted on a binary file."""
+    main_head = _commit(project, {ARENA: b"\x00map+enemies", "Source/Jam.cpp": b"// new\n"}, "enemies")
+    (worktree / "Source" / "Notes.txt").write_bytes(b"one\nuncommitted work\n")
+    seen = {}
+
+    result, editor_ran = _edit(worktree, seen=seen)
+
+    assert result["ok"] and editor_ran, result
+    assert seen[ARENA] == b"\x00map+enemies"  # the editor opened main's copy
+    assert main_head[:12] in result["note"] and ARENA in result["note"]
+    assert (worktree / "Source" / "Jam.cpp").exists()
+    assert (worktree / "Source" / "Notes.txt").read_bytes() == b"one\nuncommitted work\n"
+    _commit(worktree, {}, "night lighting")
+    code, out = _git(project, "merge", "--no-edit", "agent/agent1")
+    assert code == 0, out
+    assert (project / ARENA).read_bytes() == b"\x00map+enemies+night-lighting"
+
+
+def test_no_merge_when_main_has_not_touched_the_asset(project, worktree):
+    _commit(project, {"Source/Jam.cpp": b"// new\n"}, "code only")
+    before = _git(worktree, "rev-parse", "HEAD")[1]
+
+    result, editor_ran = _edit(worktree)
+
+    assert result["ok"] and editor_ran and "note" not in result
+    assert _git(worktree, "rev-parse", "HEAD")[1] == before
+    assert not (worktree / "Source" / "Jam.cpp").exists()
+
+
+def test_an_asset_changed_on_both_sides_is_not_edited_and_the_agent_gets_the_steps(project, worktree):
+    _commit(worktree, {ARENA: b"\x00map+my-lighting"}, "mine")
+    main_head = _commit(project, {ARENA: b"\x00map+enemies"}, "enemies")
+    before = _git(worktree, "rev-parse", "HEAD")[1]
+
+    result, editor_ran = _edit(worktree)
+
+    assert not result["ok"] and not editor_ran
+    assert result["stale_assets"] == [ARENA]
+    assert f"git merge {main_head[:12]}" in result["error"] and "checkout --theirs" in result["error"]
+    assert _git(worktree, "rev-parse", "HEAD")[1] == before
+    assert (worktree / ARENA).read_bytes() == b"\x00map+my-lighting"
+
+
+def test_an_uncommitted_edit_of_a_stale_asset_counts_as_changed_on_both_sides(project, worktree):
+    (worktree / ARENA).write_bytes(b"\x00map+unsaved")
+    _commit(project, {ARENA: b"\x00map+enemies"}, "enemies")
+
+    result, editor_ran = _edit(worktree)
+
+    assert not result["ok"] and not editor_ran and result["stale_assets"] == [ARENA]
+    assert (worktree / ARENA).read_bytes() == b"\x00map+unsaved"
+
+
+def test_a_merge_that_conflicts_elsewhere_is_undone_and_reported(project, worktree):
+    _commit(worktree, {"Source/Notes.txt": b"mine\n"}, "my notes")
+    main_head = _commit(project, {ARENA: b"\x00map+enemies", "Source/Notes.txt": b"theirs\n"}, "enemies")
+    before = _git(worktree, "rev-parse", "HEAD")[1]
+
+    result, editor_ran = _edit(worktree)
+
+    assert not result["ok"] and not editor_ran
+    assert "Notes.txt" in result["error"] and f"git merge {main_head[:12]}" in result["error"]
+    assert _git(worktree, "rev-parse", "HEAD")[1] == before
+    assert _git(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD")[0] != 0
+    assert _git(worktree, "status", "--porcelain")[1] == ""
+    assert (worktree / "Source" / "Notes.txt").read_bytes() == b"mine\n"
+
+
+def test_the_agents_own_merge_in_progress_is_left_alone(project, worktree):
+    """The merge-conflict retry takes main's copy and re-runs its generator
+    script before it commits the merge."""
+    _commit(worktree, {ARENA: b"\x00map+my-lighting"}, "mine")
+    main_head = _commit(project, {ARENA: b"\x00map+enemies"}, "enemies")
+    assert _git(worktree, "merge", main_head)[0] != 0
+    _git(worktree, "checkout", "--theirs", ARENA)
+    _git(worktree, "add", ARENA)
+    seen = {}
+
+    result, editor_ran = _edit(worktree, seen=seen)
+
+    assert result["ok"] and editor_ran and "note" not in result, result
+    assert seen[ARENA] == b"\x00map+enemies"
+    assert _git(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD")[0] == 0
+
+
+def test_a_new_asset_and_the_main_checkout_need_no_sync(project, worktree, monkeypatch):
+    _commit(project, {"Source/Jam.cpp": b"// new\n"}, "code only")
+    assert ua.sync_assets_with_main(worktree, ["Content/New/Thing.uasset"]) is None
+    assert ua.sync_assets_with_main(project, [ARENA]) is None

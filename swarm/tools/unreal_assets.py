@@ -165,6 +165,83 @@ def lock_assets(files: list[str]) -> dict | None:
     return None
 
 
+def _git(root: Path, *args: str, timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=timeout)
+
+
+def _blob(root: Path, rev: str, rel: str) -> str:
+    """Blob id of *rel* at *rev* ("" when the file is not there)."""
+    found = _git(root, "rev-parse", "-q", "--verify", f"{rev}:{rel}")
+    return found.stdout.strip() if found.returncode == 0 else ""
+
+
+def _main_head(root: Path) -> str:
+    """HEAD of the project's main checkout when *root* is one of its worktrees, else ""."""
+    lines = _git(root, "worktree", "list", "--porcelain").stdout.split("\n\n")[0].splitlines()
+    entry = dict(line.split(" ", 1) for line in lines if " " in line)
+    main_root = entry.get("worktree", "")
+    if not main_root or Path(main_root).resolve() == root.resolve():
+        return ""
+    return entry.get("HEAD", "")
+
+
+def sync_assets_with_main(root: Path, files: list[str]) -> dict | None:
+    """Put the worktree on top of the project's head before a locked asset is edited.
+
+    A lock stops two agents editing an asset at once; it does not stop this
+    worktree, branched before the other agent's edit merged, from holding the
+    old copy.  An edit of that copy is a binary conflict at merge.  So when
+    main's copy of a file in *files* is newer than the one this branch started
+    from, main is merged in first.
+
+    Returns None when there was nothing to do, {"synced": [...], "main_head"}
+    after a merge, or an error result when the agent has to sort it out.
+    """
+    if not files:
+        return None
+    try:
+        main_head = _main_head(root)
+        if not main_head or _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+            return None  # not a worktree, or the agent is in the middle of its own merge
+        base = _git(root, "merge-base", "HEAD", main_head).stdout.strip()
+        if not base or base == main_head:
+            return None
+        stale = [f for f in files if _blob(root, main_head, f) != _blob(root, base, f)]
+        if not stale:
+            return None
+        head = main_head[:12]
+        uncommitted = changed_assets(root)
+        both = [f for f in stale if f in uncommitted or _blob(root, "HEAD", f) != _blob(root, base, f)]
+        if both:
+            return {"ok": False, "stale_assets": both, "error": (
+                f"The project's main has a newer copy of {both} than the one your branch started from, and "
+                "your branch has changed it too. A binary asset cannot be merged, so your change has to be "
+                "re-applied on top of the project's copy:\n"
+                "1. Commit your other work (git_commit).\n"
+                "2. For each of these files drop uncommitted edits: run_command(\"git checkout -- <file>\").\n"
+                f"3. run_command(\"git merge {head}\"). If it reports a conflict on the file, take the project's "
+                "copy: git checkout --theirs <file>; git add <file>; then finish the merge commit.\n"
+                "4. Call this tool again, re-running your generator script(s) for the file.")}
+        merged = _git(root, "merge", "--no-edit", main_head, timeout=300)
+        if merged.returncode == 0:
+            return {"synced": stale, "main_head": head}
+        _git(root, "merge", "--abort")
+        return {"ok": False, "stale_assets": stale, "error": (
+            f"The project's main has a newer copy of {stale} than your worktree, and merging main in "
+            f"automatically did not work:\n{(merged.stdout + merged.stderr).strip()[-700:]}\n"
+            f"Commit your work, run_command(\"git merge {head}\"), resolve what it reports (keep both "
+            "sides' intent in text files), commit the merge, then call this tool again.")}
+    except Exception as e:
+        print(f"[UNREAL] asset sync with main skipped: {e}")
+        return None
+
+
+def synced_note(synced: dict) -> str:
+    return (f"Before this edit your worktree was merged with the project's head ({synced['main_head']}), "
+            f"because main had a newer copy of {synced['synced']}. Other files may have changed too: "
+            "re-read anything you are about to edit.")
+
+
 def unreal_edit_assets(script: str, assets, timeout: int = DEFAULT_TIMEOUT) -> dict:
     import swarm.agent_runtime as _rt
     from swarm.tools._shared import _project_root
@@ -194,6 +271,10 @@ def unreal_edit_assets(script: str, assets, timeout: int = DEFAULT_TIMEOUT) -> d
     locked = lock_assets(files)
     if locked:
         return locked
+    # Before the build check: a merge can bring in source changes too.
+    synced = sync_assets_with_main(root, files)
+    if synced and "error" in synced:
+        return synced
 
     # Builds may run on the remote Linux worker, which never refreshes this
     # machine's editor binaries; a stale editor cannot load the project module.
@@ -263,6 +344,8 @@ def unreal_edit_assets(script: str, assets, timeout: int = DEFAULT_TIMEOUT) -> d
     if python_errors:
         result["python_errors"] = python_errors[:20]
     result["locked_assets"] = files
+    if synced:
+        result["note"] = synced_note(synced)
     if len(script_output) > SCRIPT_OUTPUT_KEEP:
         script_output = "[... earlier output trimmed ...]\n" + script_output[-SCRIPT_OUTPUT_KEEP:]
     result["script_output"] = script_output
