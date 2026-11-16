@@ -445,14 +445,17 @@ def _mark_agent_finished(agent_id: str, success: bool, exit_code: int,
                          output_tokens: int, loop_count: int = 0,
                          cache_read_tokens: int = 0, cache_write_tokens: int = 0,
                          provider: str = "", model: str = "",
-                         estimated_cost_usd: float = 0.0):  # noqa: PLR0913
+                         estimated_cost_usd: float = 0.0,
+                         status: Optional[str] = None):  # noqa: PLR0913
+    """*status* overrides the completed/failed pair (a run that ended with a
+    blocked report is neither)."""
     al = _al()
     al._lazy_imports()
     db = al.db
     agent_meta = {"diff_stat": diff_stat} if diff_stat else {}
     db.agent_update_status(
         agent_id,
-        "completed" if success else "failed",
+        status or ("completed" if success else "failed"),
         completed_at=datetime.now().isoformat(),
         exit_code=exit_code,
         output=output[-1000:],
@@ -1172,6 +1175,8 @@ def _finish_agent(agent_id: str, exit_code: int, project: Optional[str],
       5. Task outcome path:
          a. Success: reparent continuation dependents → complete task in DB
          b. Failure: handle worktree validation failure or normal failure
+         c. Blocked (the agent called report_blocked): task back to pending,
+            held for the operator; worktree kept, nothing merged, no retry
       6. Release project lock; clean up script file
       7. Post-completion pipeline (plan validation, post-validation, auto-tasks, learnings)
     """
@@ -1213,6 +1218,15 @@ def _finish_agent(agent_id: str, exit_code: int, project: Optional[str],
             "no complete PLAYTHROUGH_RESULT receipt with agency evidence was recorded"
         )
         success = False
+    # The agent said it could not finish (report_blocked): whatever the exit
+    # code or the log says, this run is neither a completion nor a failure.
+    # Decided from the hold this agent filed on its task, not from its output.
+    from swarm import blocked as _blocked
+    blocked_report = _blocked.report_by(task_snapshot_for_completion, agent_id)
+    if blocked_report:
+        print(f"[Swarm] Agent {agent_id[:8]} reported task {task_id} blocked: "
+              f"{str(blocked_report.get('why') or '')[:160]}")
+        success = False
 
     # Phase 3 -- worktree phase (validate pre-merge, merge, cleanup).
     wt_path_str, wt_branch = _active_worktree_handle(agent_id)
@@ -1231,9 +1245,11 @@ def _finish_agent(agent_id: str, exit_code: int, project: Optional[str],
                 print(f"[Swarm] Stopped game process(es) {_games} left by {agent_id[:8]}")
         except Exception as _game_err:
             print(f"[Swarm] WARNING: game cleanup failed for {agent_id[:8]}: {_game_err}")
+    # A blocked run's worktree is kept unmerged, as a continuation's is: the
+    # run that follows the operator's release picks it up.
     worktree_result = _finish_worktree_phase(
         agent_id, success, project, task_id, wt_path_str, wt_branch,
-        keep_for_continuation=continuation_spawned_in_output,
+        keep_for_continuation=continuation_spawned_in_output or bool(blocked_report),
     )
     success = worktree_result.success
     validation_failed_in_worktree = worktree_result.validation_failed
@@ -1261,6 +1277,7 @@ def _finish_agent(agent_id: str, exit_code: int, project: Optional[str],
         provider=provider,
         model=model,
         estimated_cost_usd=cost,
+        status="blocked" if blocked_report else None,
     )
     if project and _tier_stats:
         try:
@@ -1294,7 +1311,14 @@ def _finish_agent(agent_id: str, exit_code: int, project: Optional[str],
         # continuation depending on the failed task itself -- permanent deadlock.
         spawned_continuation = _phase_reparent_continuation(task_id, full_output)
 
-        if success or spawned_continuation:
+        if blocked_report:
+            # Phase 5 (blocked) -- back to pending with the hold in place: no
+            # attempt spent, no retry or research feeder, dependents keep
+            # waiting, and the scheduler passes over it until an operator
+            # releases it (POST /api/tasks/<id>/unblock).
+            db.task_update_status(task_id, "pending")
+            print(f"[Swarm] Task {task_id} held as blocked until an operator releases it (no attempt spent)")
+        elif success or spawned_continuation:
             # Phase 5b -- success path.
             # A spawned continuation is a successful handoff even if the
             # process exit was classified as failure (for example loop-limit

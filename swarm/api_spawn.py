@@ -10,6 +10,7 @@ import time
 from swarm.task_chains import chain_to_project_head
 from swarm.api_projects import _sync_managed_projects
 from swarm.dependencies import is_dependency_met
+from swarm import blocked as _blocked
 from swarm import containment_breaker
 import swarm.orchestrator as _orchestrator_mod
 
@@ -88,6 +89,12 @@ def register_routes(app, task_source, orchestrator, generate_task_script, config
                     "error": "Task is on containment hold -- review it and POST /api/tasks/<id>/containment-release first",
                     "task_id": task_id,
                 }), 409
+            if _blocked.is_blocked(task.to_dict()):
+                return jsonify({
+                    "error": "Task was reported blocked by its agent -- read the report "
+                             "(GET /api/blocked-tasks) and POST /api/tasks/<id>/unblock first",
+                    "task_id": task_id,
+                }), 409
             # Force to pending so spawn_agent accepts it
             if task.status != "pending":
                 task.status = "pending"
@@ -110,6 +117,7 @@ def register_routes(app, task_source, orchestrator, generate_task_script, config
             t for t in pending
             if t.project == project
             and not containment_breaker.is_held(t.to_dict())
+            and not _blocked.is_blocked(t.to_dict())
             and all(is_dependency_met(d, all_task_ids, completed_ids) for d in (t.dependencies or []))
         ]
         project_pending.sort(key=lambda t: (-t.priority, t.id))

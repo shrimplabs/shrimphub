@@ -1753,6 +1753,28 @@ class TestMainLoop:
         assert last["role"] == "user"
         assert "list_files" in last["content"]
 
+    def test_report_blocked_ends_the_run_without_completing(self, tmp_path, capsys):
+        """An accepted report_blocked stops the loop: exit 0, no TASK_COMPLETE
+        asked for, no continuation, and the status line says blocked."""
+        _init_git(tmp_path / "workspace" / "test-proj")
+        call = ('[TOOL_CALL]{"tool": "report_blocked", "args": {"done": "notes", '
+                '"not_done": "the release", "why": "no publish_release tool"}}[/TOOL_CALL]')
+        posted = []
+
+        def api(method, path, payload=None, timeout=30):
+            posted.append((method, path, payload))
+            return {"ok": True, "blocked": True, "message": "Recorded"}
+
+        with patch("swarm.agent_runtime.call_llm", return_value=(call, {"input": 0, "output": 0}, [])) as llm, \
+             patch("swarm.tools.core._api_request", side_effect=api), \
+             patch("swarm.agent_runtime.spawn_continuation_task") as spawn:
+            code = rt.main()
+
+        assert code == 0 and llm.call_count == 1 and not spawn.called
+        assert [p[:2] for p in posted if p[1].endswith("/blocked")] == [("POST", "/api/projects/test-proj/blocked")]
+        out = capsys.readouterr().out
+        assert '"status": "blocked"' in out and "Task complete!" not in out
+
     def test_no_tool_calls_after_nudge_fails_closed(self, tmp_path):
         _init_git(tmp_path / "workspace" / "test-proj")
         with patch("swarm.agent_runtime.call_llm", return_value=("I'm thinking...", {"input": 0, "output": 0}, [])):

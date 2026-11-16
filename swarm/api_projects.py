@@ -938,8 +938,56 @@ def register_routes(app, project_registry, workspace, task_source, orchestrator,
         except ValueError:
             limit = 50
         project = request.args.get("project", "")
-        reports = [r for r in _issues.read(data_dir) if not project or r.get("project") == project]
+        kind = request.args.get("kind", "")
+        reports = [r for r in _issues.read(data_dir)
+                   if (not project or r.get("project") == project) and (not kind or _issues.kind_of(r) == kind)]
         return jsonify({"count": len(reports), "issues": reports[-limit:] if limit > 0 else reports})
+    @app.route("/api/projects/<project_name>/blocked", methods=["POST"])
+    def report_blocked_route(project_name):
+        """An agent says it cannot finish its task (report_blocked tool).
+        Body: {"done": str, "not_done": str, "why": str}. The task is held, not
+        completed and not failed, until an operator releases it (swarm.blocked)."""
+        from flask import g as _g
+        from swarm import blocked as _blocked
+        data = request.get_json(silent=True) or {}
+        principal = getattr(_g, "swarm_principal", None) or {}
+        is_agent = principal.get("kind") == "agent"
+        task_id = str((principal.get("task_id") if is_agent else data.get("task_id")) or "")
+        result = _blocked.record(
+            db, data_dir, project=project_name, task_id=task_id,
+            agent_id=str((principal.get("agent_id") if is_agent else data.get("agent_id")) or ""),
+            done=data.get("done", ""), not_done=data.get("not_done", ""), why=data.get("why", ""))
+        if result.get("ok"):
+            print(f"[Swarm] Task {task_id} reported blocked by its agent: {str(data.get('why', ''))[:120]}")
+        return jsonify(result), 200
+    @app.route("/api/blocked-tasks", methods=["GET"])
+    def list_blocked_tasks():
+        """Operator view: tasks waiting on a person because their agent reported
+        them blocked. Release one with POST /api/tasks/<id>/unblock."""
+        from swarm import blocked as _blocked
+        project = request.args.get("project", "")
+        tasks = [
+            {"id": t["id"], "project": t.get("project"), "type": t.get("type"), "status": t.get("status"),
+             "description": t.get("description"), "report": (t.get("metadata") or {}).get(_blocked.HOLD_KEY)}
+            for t in db.task_get_all()
+            if _blocked.is_blocked(t) and (not project or t.get("project") == project)
+        ]
+        return jsonify({"count": len(tasks), "tasks": tasks})
+    @app.route("/api/tasks/<task_id>/unblock", methods=["POST"])
+    def unblock_task(task_id):
+        """Operator-only: release a task its agent reported blocked (swarm.blocked;
+        lives here, beside the report route, for data_dir).
+        Body: {"reply": str} -- optional; the next run reads it with the report."""
+        from swarm import blocked as _blocked
+        task = db.task_get(task_id)
+        if not task:
+            return jsonify({"error": "Task not found"}), 404
+        if not _blocked.is_blocked(task):
+            return jsonify({"error": "Task is not blocked"}), 409
+        data = request.get_json(silent=True) or {}
+        meta = _blocked.release(db, data_dir, task_id, reply=data.get("reply", ""))
+        print(f"[Swarm] Task {task_id} released from its blocked report by operator")
+        return jsonify({"success": True, "task_id": task_id, "metadata": meta})
     @app.route("/api/projects/<project_name>/repair", methods=["POST"])
     def repair_project(project_name):
         """Surgical repair of a broken project.

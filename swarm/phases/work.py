@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 
 from swarm import balance_check as _balance
+from swarm.tools import blocked as _blocked_tool
 from swarm.pipeline import Phase, TaskState, format_tool_result, register_phase
 from swarm.tool_dispatch import execute_tool, validate_tool_call
 from swarm.runtime_helpers import _take_operator_hint
@@ -69,8 +70,11 @@ Available tools:
 - vision_query(image_path, question, model) -- analyze screenshots with the configured vision model
 - kill_game() -- stop the launched game (pkill/killall are blocked)
 - report_controller_issue(summary, details) -- you work through the swarm controller (these tools, the task system); if it seems to have a real bug, report it here and carry on -- do not import or patch its code
+- report_blocked(done, not_done, why) -- the honest ending when part of the task cannot be done from here (it names a tool, service, file or credential you do not have and cannot reasonably make): finish and commit what you can, then call this. It ends your run; the task is held for a person instead of being marked complete or failed
 
 When done, output: WORK_COMPLETE
+WORK_COMPLETE means the whole task was done as written. If a step could not be done, do not build a
+stand-in for the missing piece or invent its result -- call report_blocked. That is an accepted ending, not a failure.
 
 IMPORTANT: Every action must use the [TOOL_CALL] format above. Never describe what you would do -- always output the tool call directly.
 """
@@ -658,6 +662,7 @@ class WorkPhase(Phase):
         commit_sha = None
         _head_at_start = (_git_out("git rev-parse HEAD") or "").strip() or None
         completed = False
+        blocked_report = None  # the agent's report_blocked args, once the controller accepted them
         vision_calls_since_write = 0
         mutation_tool_calls = 0
         _stall_detector = StallDetector()
@@ -895,6 +900,13 @@ class WorkPhase(Phase):
                         continue
                     vision_calls_since_write += 1
                 result = execute_tool(tc)
+                if _blocked_tool.ended_run(tool_name, result):
+                    # The agent said it cannot finish and the controller recorded it:
+                    # stop here. Not a completion and not a failure (swarm.blocked).
+                    blocked_report = dict(tc.get("args") or {})
+                    self.log(f"[Blocked] report_blocked accepted at loop {loop}: "
+                             f"{str(blocked_report.get('why', ''))[:200]!r}")
+                    break
                 if tool_name in {"write_file", "patch_file", "append_file", "git_commit"}:
                     vision_calls_since_write = 0
                     mutation_tool_calls += 1
@@ -948,6 +960,8 @@ class WorkPhase(Phase):
                         except Exception as _mi_exc:
                             self.log(f"[MetaInv] Failed: {_mi_exc}")
 
+            if blocked_report is not None:
+                break
             messages.append({"role": "user", "content": "\n\n".join(tool_results)})
 
             # Mid-loop compaction: keep the work conversation from growing unboundedly.
@@ -989,6 +1003,15 @@ class WorkPhase(Phase):
             "tier_stats": _work_tier_stats if _work_adaptive else None,
         }
         state.record_phase_loops("work", loop)
+
+        if blocked_report is not None:
+            # Uncommitted edits go onto the worktree branch (never main) so the
+            # kept worktree shows the next run exactly what was finished.
+            if mutation_tool_calls > _checkpointed_at_mutations:
+                _checkpoint_commit(loop, self.log)
+            state.blocked = True
+            state.work_report["blocked"] = blocked_report
+            return state
 
         if not completed:
             self.log("Work hit loop limit without completing")

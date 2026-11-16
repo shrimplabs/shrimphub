@@ -32,6 +32,7 @@ from swarm import db
 from swarm import project_kind as _project_kind
 from swarm import worktree
 from swarm import containment_breaker
+from swarm import blocked as _blocked
 from swarm import constants
 from swarm import validation as _validation
 from swarm import learnings as _learnings
@@ -1171,6 +1172,9 @@ def _get_next_task(exclude_ids: set | None = None) -> Optional[Dict]:
             continue
         # Held by the containment breaker until an operator releases it.
         if containment_breaker.is_held(t):
+            continue
+        # Reported blocked by its own agent: waits for the operator's release.
+        if _blocked.is_blocked(t):
             continue
         # Cap concurrent vision QA agents to avoid overloading mlx-vlm.
         if t.get("type") == "qa" and qa_active_count >= _MAX_CONCURRENT_VISION_QA:

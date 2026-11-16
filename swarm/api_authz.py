@@ -99,6 +99,9 @@ _AGENT_PROJECT_POST_SUBPATHS: frozenset = frozenset({
     # A suspected controller bug, appended to data/controller_issues.jsonl
     # (swarm.controller_issues): append-only, capped per task.
     "/controller-issue",
+    # "I cannot finish my task" (swarm.blocked): holds the agent's OWN task --
+    # the task id comes from the token, not the body. Release is operator-only.
+    "/blocked",
     # Controller-side remote compile of the agent's own worktree (unreal_build).
     "/build",
 })
@@ -160,7 +163,8 @@ class _Scope:
         return self.all_in_project(_ids_from(body.get("dependencies")))
 
     def containment_meta_unchanged(self, task_id: str, body: dict) -> bool:
-        """False when *body* would set or clear a containment-breaker metadata key.
+        """False when *body* would set or clear a containment-breaker metadata key
+        or a blocked report (swarm.blocked).
 
         PATCH replaces metadata wholesale, so dropping a key counts as a change.
         """
@@ -176,8 +180,9 @@ class _Scope:
         old_meta = task.get("metadata") or {}
         if not isinstance(old_meta, dict):
             old_meta = {}
+        from swarm.blocked import PROTECTED_META_KEYS as _BLOCKED_KEYS
         from swarm.containment_breaker import PROTECTED_META_KEYS
-        return all(new_meta.get(k) == old_meta.get(k) for k in PROTECTED_META_KEYS)
+        return all(new_meta.get(k) == old_meta.get(k) for k in PROTECTED_META_KEYS | _BLOCKED_KEYS)
 
     def task_item_ok(self, item: dict, require_project: bool) -> bool:
         proj = item.get("project")
@@ -293,7 +298,7 @@ def agent_request_allowed(method: str, path: str, principal: dict, db,
             elif not scope.body_deps_ok(body):
                 return False, "dependency outside own project"
             if rest == "" and not scope.containment_meta_unchanged(tid, body):
-                return False, "containment hold/review metadata is operator-only"
+                return False, "containment hold/review and blocked-report metadata is operator-only"
             return True, "task mutation in own project"
         return False, "task route not in agent allow-list"
 

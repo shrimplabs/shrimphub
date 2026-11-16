@@ -538,6 +538,12 @@ def spawn_agent(task: Dict, generate_script_fn) -> Optional[str]:
             f"with status={current_task.get('status')} agent_id={current_task.get('agent_id')}"
         )
         return None
+    from swarm import blocked as _blocked
+    if _blocked.is_blocked(current_task):
+        # Every spawn path ends here; the scheduler and /api/spawn check earlier.
+        print(f"[Swarm] Refusing to spawn agent for task {task.get('id', '')[:8]}: "
+              "reported blocked, waiting for an operator's release")
+        return None
 
     existing_agent = None
     if task.get("id"):

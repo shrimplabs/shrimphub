@@ -14,6 +14,12 @@ from swarm.tools._shared import ToolContext, sync_tool_context
 from swarm.tools.shell import run_command, run_python
 
 
+@pytest.fixture(autouse=True)
+def first_notice_of_the_run(monkeypatch):
+    """Each test starts as a fresh agent run: the next notice is the full one."""
+    monkeypatch.setattr(cn, "_shown", 0)
+
+
 @pytest.fixture
 def proj(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
@@ -68,6 +74,82 @@ def test_the_controller_project_itself_earns_no_notice(tmp_path):
     (tmp_path / "swarm_runner.py").write_text("")
     assert cn.controller_notice("from swarm import db", tmp_path) is None
     assert cn.controller_notice("from swarm import db", tmp_path / "swarm") == cn.CONTROLLER_NOTICE
+
+
+# --- naming the checkout by path (the 2026-11-16 trial) ---------------------------
+
+ROOT = "/srv/ctl/swarm-controller"
+
+
+@pytest.fixture
+def checkout(monkeypatch):
+    monkeypatch.setattr(cn, "_controller_roots", lambda: (ROOT, "~/ctl/swarm-controller"))
+
+
+@pytest.mark.parametrize("text", [
+    # What the trial agent ran, 66 times, without a single notice.
+    f"grep -rn publish_release {ROOT}/swarm --include=*.py | head",
+    f"sed -n 1,80p {ROOT}/swarm/tool_dispatch.py",
+    f"cd {ROOT} && git log --oneline -5",
+    f"ls {ROOT}",
+    f"ls {ROOT}/",
+    f"cat '{ROOT}/prompts/feature.yaml'",
+    "ls ~/ctl/swarm-controller/swarm/tools",
+    f"open('{ROOT}/config.json').read()",
+    # One exempt path does not excuse another in the same command.
+    f"cat {ROOT}/templates/godot/check_scripts.gd {ROOT}/swarm/api.py",
+])
+def test_naming_a_path_inside_the_controller_earns_the_notice(checkout, text):
+    assert cn.controller_notice(text) == cn.CONTROLLER_NOTICE
+
+
+@pytest.mark.parametrize("text", [
+    # Paths the prompts hand out.
+    f"cp -f {ROOT}/templates/godot/autoload/state_server.gd autoload/",
+    f"python3 {ROOT}/tools/qa_probe.py --port 11009",
+    f"cat {ROOT}/data/agent_t1_scratch.md",
+    f"sed -n 1,60p {ROOT}/swarm/tools/playthrough_kit.py",
+    f"import sys; sys.path.insert(0, '{ROOT}'); from swarm.tools.playthrough_kit import Bot",
+    # A sibling directory, and the variable rather than the path.
+    f"ls {ROOT}-backup/swarm",
+    "echo $SWARM_CONTROLLER_PATH",
+    "curl -s http://localhost:5001/api/tasks",
+])
+def test_paths_the_prompts_hand_out_earn_no_notice(checkout, text):
+    assert cn.controller_notice(text) is None
+
+
+def test_an_agent_working_inside_the_checkout_earns_no_path_notice(checkout, tmp_path, monkeypatch):
+    root = tmp_path / "ctl"
+    (root / "worktrees" / "wt1").mkdir(parents=True)
+    monkeypatch.setattr(cn, "_controller_roots", lambda: (str(root.resolve()),))
+    text = f"grep -rn foo {root.resolve()}/swarm"
+    assert cn.controller_notice(text, root) is None
+    assert cn.controller_notice(text, root / "worktrees" / "wt1") is None
+    assert cn.controller_notice(text, tmp_path / "elsewhere") == cn.CONTROLLER_NOTICE
+
+
+def test_the_real_checkout_is_among_the_roots(monkeypatch):
+    from pathlib import Path
+    real = Path(cn.__file__).resolve().parents[2]
+    monkeypatch.setenv("SWARM_CONTROLLER_PATH", "/opt/linked-controller/")
+    roots = cn._controller_roots()
+    assert str(real) in roots and "/opt/linked-controller" in roots
+    assert cn.controller_notice(f"ls {real}/swarm") == cn.CONTROLLER_NOTICE
+    assert cn.controller_notice(f"ls {real}/swarm", real) is None
+
+
+def test_later_notices_in_a_run_are_the_short_reminder(checkout):
+    first = cn.with_controller_notice({"ok": True}, f"ls {ROOT}/swarm")
+    second = cn.with_controller_notice({"ok": True}, "import swarm.db")
+    third = cn.with_controller_notice({"ok": True}, f"ls {ROOT}/swarm")
+    assert first["note"] == cn.CONTROLLER_NOTICE
+    assert second["note"] == cn.REPEAT_NOTICE.format(n=2) and third["note"] == cn.REPEAT_NOTICE.format(n=3)
+    assert len(second["note"]) < len(first["note"]) / 2
+    for note in (first["note"], second["note"]):
+        assert "report_controller_issue" in note and "report_blocked(done, not_done, why)" in note
+    # A call that earns nothing does not use up the full notice.
+    assert cn.with_controller_notice({"ok": True}, "ls .") == {"ok": True}
 
 
 def test_the_notice_is_added_once_and_keeps_an_existing_note():

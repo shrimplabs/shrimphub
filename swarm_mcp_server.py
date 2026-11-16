@@ -759,6 +759,36 @@ def swarm_reset_task(task_id: str) -> str:
 
 
 @mcp.tool()
+def swarm_blocked_tasks(project: str = "") -> str:
+    """
+    List tasks whose agent stopped and reported it could not finish (report_blocked).
+
+    Each entry carries the agent's report: what it did, what is left, and why.
+    A blocked task is not completed and not failed; it waits, with its
+    dependents, until swarm_unblock_task() releases it.
+    """
+    result = _get("/api/blocked-tasks" + (f"?project={project}" if project else ""))
+    if "error" in result:
+        return f"Error: {result['error']}"
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool()
+def swarm_unblock_task(task_id: str, reply: str = "") -> str:
+    """
+    Release a blocked task so it can run again.
+
+    reply: what the next run should know (where the missing piece is, or how
+    the task changed). It is put at the top of that run's prompt next to the
+    report. Edit the task description first if the task itself was wrong.
+    """
+    result = _post(f"/api/tasks/{task_id}/unblock", {"reply": reply})
+    if "error" in result:
+        return f"Error: {result['error']}"
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool()
 def swarm_agent_log(agent_id: str, tail: int = 200) -> str:
     """
     Read the recent log output of an agent.

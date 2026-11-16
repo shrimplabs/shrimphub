@@ -498,12 +498,15 @@ def main() -> int:
             except Exception as _plan_ctx_err:
                 log(f"[Pipeline] plan context unavailable: {_plan_ctx_err}")
             _final_state = run_pipeline(PIPELINE, _pipeline_state, config=_pipeline_config, log_fn=log)
-            _pipeline_completed = not _final_state.failed
+            _pipeline_blocked = bool(_final_state.blocked)
+            _pipeline_completed = not _final_state.failed and not _pipeline_blocked
             _pipeline_work_loops = int((_final_state.work_report or {}).get("loops_used", 0) or 0)
             _append_history_record(
                 DATA_DIR, TASK_ID, PROJECT, TASK_TYPE,
                 _pipeline_work_loops, {},
-                0, _pipeline_completed, "pipeline_complete" if _pipeline_completed else "pipeline_failed",
+                0, _pipeline_completed,
+                "pipeline_blocked" if _pipeline_blocked
+                else "pipeline_complete" if _pipeline_completed else "pipeline_failed",
             )
             try:
                 _state_record = {
@@ -522,6 +525,7 @@ def main() -> int:
                     "validation": _final_state.validation,
                     "errors": list(_final_state.errors),
                     "failed": bool(_final_state.failed),
+                    "blocked": _pipeline_blocked,
                     # WS4/WS5 fields -- must be present for experiment metrics to read them
                     "failure_kind": _final_state.failure_kind,
                     "failure_phase": _final_state.failure_phase,
@@ -551,6 +555,8 @@ def main() -> int:
             except Exception as _pipe_write_exc:
                 log(f"WARNING: failed to write pipeline metrics files: {_pipe_write_exc}")
             _unlock_claimed_files()
+            # A blocked report is a clean exit: the controller reads the hold on
+            # the task, not the exit code, to tell it from a completion.
             return 1 if _final_state.failed else 0
         except Exception as _pipe_exc:
             log(f"[Pipeline] ERROR: {_pipe_exc} -- falling back to legacy loop")
@@ -884,6 +890,7 @@ Say TASK_COMPLETE only when every .gd file outside ignored dirs is under {MAX_LI
     loop_limit_hit = False
     task_complete_hit = False
     lock_handoff_hit: dict | None = None
+    blocked_hit: dict | None = None  # report_blocked args once the controller recorded them
     _wrap_up_injected = False
     _no_tool_call_nudged = False
     _malformed_retries: dict = {}  # loop_count → retry attempts for malformed tool calls
@@ -1406,6 +1413,10 @@ Say TASK_COMPLETE only when every .gd file outside ignored dirs is under {MAX_LI
             if isinstance(result, dict) and result.get("lock_conflict_handoff_created"):
                 lock_handoff_hit = result
                 break
+            from swarm.tools import blocked as _blocked_tool
+            if _blocked_tool.ended_run(tool_name, result):
+                blocked_hit = dict(args or {})
+                break
             # Accumulate run_command outputs for the TASK_COMPLETE guard
             if tc.get("tool") == "run_command" and isinstance(result, dict):
                 command = str((tc.get("args") or {}).get("command", ""))
@@ -1444,6 +1455,12 @@ Say TASK_COMPLETE only when every .gd file outside ignored dirs is under {MAX_LI
             stall_detector.append((tc.get("tool", ""), json.dumps(tc.get("args", {}), sort_keys=True)))
 
         conversation.append({"role": "user", "content": "\n".join(tool_results)})
+
+        if blocked_hit is not None:
+            # Neither a completion nor a failure: the task is held for the
+            # operator (swarm.blocked), so no TASK_COMPLETE and no continuation.
+            log(f"[Blocked] report_blocked accepted -- stopping: {str(blocked_hit.get('why', ''))[:200]!r}")
+            break
 
         if lock_handoff_hit:
             log(
@@ -1502,7 +1519,7 @@ Say TASK_COMPLETE only when every .gd file outside ignored dirs is under {MAX_LI
 
         tool_loop_count += 1
 
-    if tool_loop_count >= MAX_TOOL_LOOPS and not context_limit_hit:
+    if tool_loop_count >= MAX_TOOL_LOOPS and not context_limit_hit and blocked_hit is None:
         loop_limit_hit = True
         # Loop-limit exit is not automatically success. The generic
         # continuation-success shortcut only applies once the type-specific
@@ -1799,7 +1816,8 @@ Say TASK_COMPLETE only when every .gd file outside ignored dirs is under {MAX_LI
                     else:
                         auto_msg = f"{prefix}: update plan for {PROJECT}"
                     result = git_commit(auto_msg)  # guarded: refuses non-top-level roots
-                    if result.get("ok") and TASK_TYPE != "art_pass":
+                    # A blocked run's work stays on its branch until a person has read the report.
+                    if result.get("ok") and TASK_TYPE != "art_pass" and blocked_hit is None:
                         git_push()
         except Exception as e:
             log(f"WARNING: auto-commit failed (non-fatal): {e}")
@@ -1847,7 +1865,10 @@ Say TASK_COMPLETE only when every .gd file outside ignored dirs is under {MAX_LI
             )
 
     # H1-H8: determine exit reason and write history record
-    if context_limit_hit:
+    if blocked_hit is not None:
+        _exit_reason = "blocked"
+        _task_completed = False
+    elif context_limit_hit:
         _exit_reason = "context_limit"
         _task_completed = True  # continuation spawned = success exit
     elif loop_limit_hit:
@@ -1897,6 +1918,12 @@ Say TASK_COMPLETE only when every .gd file outside ignored dirs is under {MAX_LI
     except Exception:
         pass
 
+    if blocked_hit is not None:
+        log("Task reported blocked -- held for the operator, neither completed nor failed")
+        _unlock_claimed_files()
+        print(json.dumps({"status": "blocked", "project": PROJECT, "task_id": TASK_ID,
+                          "input_tokens": total_input_tokens, "output_tokens": total_output_tokens}))
+        return 0
     if task_complete_hit:
         log("Task complete!")
         _unlock_claimed_files()

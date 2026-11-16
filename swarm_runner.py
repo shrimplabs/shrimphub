@@ -981,6 +981,10 @@ def generate_task_script(task: dict) -> str:
             "Do NOT redo the task. In your worktree:\n" + "\n".join(steps)
             + "\n```\n\n" + retry_prefix
         )
+    # A run that ended with report_blocked, then released by the operator:
+    # the report and the operator's reply come before everything else.
+    from swarm import blocked as _blocked
+    retry_prefix = _blocked.prompt_block(metadata) + retry_prefix
     description = retry_prefix + description
 
     try:

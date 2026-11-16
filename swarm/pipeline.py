@@ -90,6 +90,9 @@ class TaskState:
     phase_loops: dict = field(default_factory=dict)
     errors: list = field(default_factory=list)
     failed: bool = False
+    # The agent reported it cannot finish (report_blocked, swarm.blocked) and the
+    # controller recorded it: the run stops, neither completed nor failed.
+    blocked: bool = False
 
     # --- Failure classification (WS4) ---
     # One of: "project_validation", "agent_loop_exhausted", "provider_timeout",
@@ -376,6 +379,10 @@ def run_pipeline(
         log_fn(f"  ✓ {phase_name.upper()} complete ({elapsed:.1f}s)")
         log_fn(f"{'='*60}")
 
+        if state.blocked:
+            log_fn(f"[Pipeline] Stopping -- the agent reported the task blocked in {phase_name}")
+            break
+
         if state.failed:
             # Validation repair loop (WS1): if validate just failed and we have
             # repair attempts remaining, re-run work then validate before giving up.
@@ -450,7 +457,7 @@ def run_pipeline(
                 log_fn(f"[Pipeline] Stopping — phase {phase_name} signalled failure")
                 break
 
-    log_fn(f"[Pipeline] Done. {'FAILED' if state.failed else 'OK'}")
+    log_fn(f"[Pipeline] Done. {'BLOCKED' if state.blocked else 'FAILED' if state.failed else 'OK'}")
     log_fn(state.to_summary())
     return state
 
