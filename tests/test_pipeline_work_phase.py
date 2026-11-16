@@ -488,3 +488,46 @@ def test_attempt_notes_are_recorded_on_the_task():
     assert "A fails because X" in notes
     assert patched["metadata"]["k"] == 1
     assert patched["metadata"]["attempt_notes"] == [{"attempt": 2, "notes": "- ESTABLISHED: A fails because X"}]
+
+
+# --- tool results in the prompt (format_tool_result) ---------------------------
+
+from swarm.pipeline import TOOL_RESULT_LIMIT, format_tool_result
+
+
+def test_short_tool_results_reach_the_prompt_unchanged():
+    result = {"stdout": "hello", "ok": True, "error": ""}
+    assert format_tool_result(result) == json.dumps(result)
+    assert format_tool_result("plain text") == "plain text"
+
+
+def test_an_error_after_a_long_output_field_is_not_cut_off():
+    result = {"ok": False, "stdout": "compiling...\n" * 2000,
+              "stderr": "Game.cpp(41): error C2065: 'Hp': undeclared identifier"}
+    assert "C2065" not in json.dumps(result)[:TOOL_RESULT_LIMIT]  # the old prefix cut
+    text = format_tool_result(result)
+    assert len(text) <= TOOL_RESULT_LIMIT
+    assert "C2065" in text and '"ok": false' in text
+    assert text.index("C2065") < text.index("compiling")  # status fields first
+    assert "chars omitted" in text
+
+
+def test_the_end_of_a_long_output_survives_as_well_as_the_start():
+    log = "start of build\n" + "noise line\n" * 3000 + "FAILED: 3 errors, see above"
+    for result in ({"ok": True, "output": log}, log):
+        text = format_tool_result(result)
+        assert len(text) <= TOOL_RESULT_LIMIT
+        assert "start of build" in text and "FAILED: 3 errors" in text
+
+
+def test_long_non_text_fields_still_fit_the_limit():
+    text = format_tool_result({"files": [f"Source/File{i}.cpp" for i in range(2000)], "error": "too many"})
+    assert len(text) <= TOOL_RESULT_LIMIT and text.startswith('{"error": "too many"')
+
+
+@pytest.mark.parametrize("phase", ["diagnose", "plan", "scout", "work"])
+def test_every_tool_running_phase_uses_the_formatter(phase):
+    import importlib
+    import inspect
+    source = inspect.getsource(importlib.import_module(f"swarm.phases.{phase}"))
+    assert "format_tool_result(result)" in source and "[:4000]" not in source

@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import re
 
-from swarm.pipeline import Phase, TaskState, register_phase
+from swarm.pipeline import Phase, TaskState, format_tool_result, register_phase
 from swarm.tool_dispatch import execute_tool, validate_tool_call
 from swarm.llm_utils import call_llm, parse_tool_calls
 
@@ -343,8 +343,7 @@ class ScoutPhase(Phase):
                     tool_results.append(f"[{tool_name}] Validation error: {err}")
                     continue
                 result = execute_tool(tc)
-                result_str = json.dumps(result) if isinstance(result, dict) else str(result)
-                tool_results.append(f"[{tool_name}]\n{result_str[:4000]}")
+                tool_results.append(f"[{tool_name}]\n{format_tool_result(result)}")
 
             messages.append({"role": "user", "content": "\n\n".join(tool_results)})
 

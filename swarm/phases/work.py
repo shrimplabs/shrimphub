@@ -18,7 +18,7 @@ from pathlib import Path
 import yaml
 
 from swarm import balance_check as _balance
-from swarm.pipeline import Phase, TaskState, register_phase
+from swarm.pipeline import Phase, TaskState, format_tool_result, register_phase
 from swarm.tool_dispatch import execute_tool, validate_tool_call
 from swarm.runtime_helpers import _take_operator_hint
 from swarm.llm_utils import call_llm, parse_tool_calls
@@ -923,7 +923,7 @@ class WorkPhase(Phase):
                 _run_line = _balance.run_log_line(tool_name, tc.get("args", {}), result)
                 if _run_line:
                     self.log(_run_line)  # bot progress for the plateau check
-                tool_results.append(f"[{tool_name}]\n{result_str[:4000]}")
+                tool_results.append(f"[{tool_name}]\n{format_tool_result(result)}")
 
                 # Meta-investigation: fire when the same error repeats 3+ times
                 _result_lower = result_str.lower()

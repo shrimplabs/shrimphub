@@ -165,6 +165,46 @@ class Phase:
 PHASE_REGISTRY: dict[str, type[Phase]] = {}
 
 
+TOOL_RESULT_LIMIT = 4000
+# Shown before everything else in a result too long to show whole.
+_RESULT_STATUS_KEYS = ("ok", "error", "errors", "python_errors", "stderr", "returncode", "exit_code")
+
+
+def _head_tail(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    marker = "\n[... {} chars omitted ...]\n"
+    keep = max(limit - len(marker) - 6, 0)
+    head = keep // 2
+    tail = keep - head
+    return text[:head] + marker.format(len(text) - keep) + (text[-tail:] if tail else "")
+
+
+def format_tool_result(result: Any, limit: int = TOOL_RESULT_LIMIT) -> str:
+    """A tool result as prompt text, at most ``limit`` chars.
+
+    A result that fits is returned as before. A longer one is not cut from the
+    start (which lost a build's errors behind its output): status and error
+    fields move to the front, and the longest text fields keep head and tail.
+    """
+    text = json.dumps(result) if isinstance(result, dict) else str(result)
+    if len(text) <= limit or not isinstance(result, dict):
+        return _head_tail(text, limit)
+    ordered = {k: result[k] for k in _RESULT_STATUS_KEYS if k in result}
+    ordered.update((k, v) for k, v in result.items() if k not in ordered)
+    for _ in range(len(ordered)):
+        over = len(json.dumps(ordered)) - limit
+        if over <= 0:
+            break
+        long_fields = [k for k, v in ordered.items() if isinstance(v, str) and len(v) > 400]
+        if not long_fields:
+            break
+        # Shrink status fields last: they are what the agent most needs whole.
+        key = max(long_fields, key=lambda k: (k not in _RESULT_STATUS_KEYS, len(ordered[k])))
+        ordered[key] = _head_tail(ordered[key], max(400, len(ordered[key]) - over))
+    return _head_tail(json.dumps(ordered), limit)
+
+
 def register_phase(cls: type[Phase]) -> type[Phase]:
     """Decorator to register a phase class by its name."""
     PHASE_REGISTRY[cls.name] = cls
