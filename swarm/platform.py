@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -271,6 +272,44 @@ def unreal_game_processes() -> dict[int, str]:
         if pid_str.isdigit() and " -game" in command and "-StatePort=" in command:
             procs[int(pid_str)] = command
     return procs
+
+
+_CRASH_CLIENT_RE = re.compile(r"(?:^|/)CrashReportClient(?:-[\w-]+)?(?=\s|$)")
+
+
+def crash_reporter_processes() -> dict[int, str]:
+    """Return {pid: command line} for running Unreal CrashReportClient processes."""
+    if is_windows():
+        return {}
+    flags = "-lf" if is_macos() else "-af"
+    try:
+        result = subprocess.run(["pgrep", flags, "CrashReportClient"], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return {}
+    procs: dict[int, str] = {}
+    for line in result.stdout.splitlines():
+        pid_str, _, command = line.strip().partition(" ")
+        # The engine path may hold spaces ("Epic Games"), so match the binary anywhere.
+        if pid_str.isdigit() and _CRASH_CLIENT_RE.search(command):
+            procs[int(pid_str)] = command
+    return procs
+
+
+def process_age_seconds(pid: int) -> float | None:
+    """Seconds since *pid* started, or None when it is gone or ps fails.
+
+    Controller only: sandboxed agents cannot run ps (see godot_processes).
+    """
+    try:
+        etime = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)],
+                               capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return None
+    m = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)", etime)  # [[dd-]hh:]mm:ss
+    if not m:
+        return None
+    days, hours, minutes, seconds = (int(g or 0) for g in m.groups())
+    return float(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
 
 
 def kill_godot_children(parent_pid: int) -> None:

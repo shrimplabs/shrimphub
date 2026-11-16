@@ -306,6 +306,7 @@ def _register_godot_pid(pid: int, project: str, state_port: int) -> None:
             "project": project,
             "state_port": state_port,
             "spawned_at": _time.time(),
+            "task_id": TASK_ID if TASK_ID != "unknown" else "",
         }
         path.write_text(json.dumps(registry, indent=2))
 
@@ -320,6 +321,49 @@ def _deregister_godot_pid(pid: int) -> None:
             path.write_text(json.dumps(registry, indent=2))
         except Exception:
             pass
+
+
+def kill_agent_games(data_dir, task_id: str = "", worktree_path: str = "") -> list[int]:
+    """Controller side: kill the games a finished agent left running.
+
+    A game is the agent's when it was registered under *task_id*, or was
+    launched from inside *worktree_path* (a bot started with run_command does
+    not know its task). Games run in their own session, so killing the agent's
+    process tree misses them: one ran on for 71 minutes holding 2.5 GB.
+    """
+    path = Path(data_dir) / "godot_pids.json"
+    worktree = str(Path(worktree_path).resolve()) if worktree_path else ""
+    killed: list[int] = []
+    with _pid_registry_lock:
+        try:
+            registry = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return killed
+        games = None
+        for pid_str, info in list(registry.items()):
+            project = str(info.get("project") or "")
+            if worktree and project:
+                project = str(Path(project).resolve())
+            in_worktree = bool(worktree) and (project == worktree or project.startswith(worktree + os.sep))
+            if not ((task_id and info.get("task_id") == task_id) or in_worktree):
+                continue
+            del registry[pid_str]
+            if games is None:
+                games = {**godot_processes(), **unreal_game_processes()}
+            pid = int(pid_str)
+            if pid not in games:  # exited, or the PID now belongs to something else
+                continue
+            try:
+                if os.getpgid(pid) == pid:
+                    os.killpg(pid, 9)
+                else:
+                    os.kill(pid, 9)
+                killed.append(pid)
+            except OSError:
+                pass
+        if games is not None:
+            path.write_text(json.dumps(registry, indent=2))
+    return killed
 
 
 def sweep_godot_zombies() -> list[int]:

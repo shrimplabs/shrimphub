@@ -85,6 +85,7 @@ Fixes to the protocol must land in both the Godot autoloads and SwarmQA.
 | `unreal_build_jobs` | `0` | UBT `-MaxParallelActions` per build; `0` = UBT decides. Lower it to fit two builds in RAM |
 | `unreal_max_editors` | `2` | Live agent editors at once (ports 18100-18115) |
 | `unreal_editor_idle_seconds` | `600` | A live editor stops after this long without a call; the next call starts a fresh one and tells the agent unsaved state was discarded |
+| `unreal_crash_reporter_reap_minutes` | `10` | The monitor closes a crash reporter window left by a crashed run of a swarm project once it is this old; the crash report stays on disk. `0` = off |
 
 The controller kills an agent's editor when the agent finishes. With
 `sandbox_agents` on, the editor runs inside the agent's sandbox and can only

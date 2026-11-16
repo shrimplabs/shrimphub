@@ -123,6 +123,7 @@ def sync_tool_context(ctx: ToolContext) -> None:
         _qa.PROJECT = ctx.project
         _qa.PROJECT_PATH_OVERRIDE = ctx.project_path_override
         _qa.TASK_TYPE = ctx.task_type
+        _qa.TASK_ID = ctx.task_id
         _qa.API_PORT = ctx.api_port
         _qa.QA_CONFIG = ctx.qa_config
         _qa.QA_CYCLE = ctx.qa_cycle

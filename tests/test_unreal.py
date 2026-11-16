@@ -365,3 +365,46 @@ def test_builds_run_side_by_side(tmp_path, key):
     assert "-NoMutex" in cmd and "-WaitMutex" not in cmd
     assert "-NoUBA" in cmd
     assert f"-Log={proj / 'Saved' / 'UnrealBuildTool' / 'UBT.log'}" in cmd
+
+
+# --- leftover crash reporter windows -------------------------------------------
+
+def _crash_client(kind, project, pid):
+    return f"/UE Root/CrashReportClient.app/Contents/MacOS/CrashReportClient /Saved/Crashes/{kind}Report-UE-{project}-pid-{pid}-AB12CD/"
+
+
+def test_old_crash_reporters_of_swarm_projects_are_reaped():
+    clients = {
+        701: _crash_client("Crash", "LanternKeeper", 11),   # ours, old
+        702: _crash_client("Ensure", "lanternkeeper", 12),  # ours, old (ensure, other case)
+        703: _crash_client("Crash", "LanternKeeper", 13),   # ours, still fresh
+        704: _crash_client("Crash", "SomeoneElsesGame", 14),  # the operator's own project
+        705: "/UE Root/CrashReportClient.app/Contents/MacOS/CrashReportClient -Unattended",  # no folder
+        706: _crash_client("Crash", "LanternKeeper", 15),   # gone before we looked
+    }
+    ages = {701: 3600.0, 702: 601.0, 703: 30.0, 704: 9999.0, 705: 9999.0, 706: None}
+    killed = []
+    reaped = unreal.reap_crash_reporters({"LanternKeeper"}, 600, processes=lambda: clients,
+                                         age=ages.get, kill=lambda pid, sig: killed.append(pid))
+    assert reaped == killed == [701, 702]
+
+
+def test_crash_reporter_reaping_is_off_without_projects_or_a_threshold():
+    clients = {701: _crash_client("Crash", "LanternKeeper", 11)}
+    def kill(pid, sig):
+        raise AssertionError("nothing may be killed")
+    assert unreal.reap_crash_reporters(set(), 600, processes=lambda: clients, age=lambda p: 9e9, kill=kill) == []
+    assert unreal.reap_crash_reporters({"LanternKeeper"}, 0, processes=lambda: clients, age=lambda p: 9e9, kill=kill) == []
+
+
+def test_monitor_reaps_only_for_unreal_projects_in_the_workspace(tmp_path):
+    (tmp_path / "lantern").mkdir()
+    (tmp_path / "lantern" / "LanternKeeper.uproject").write_text("{}")
+    (tmp_path / "godot-game").mkdir()
+    clients = {701: _crash_client("Crash", "LanternKeeper", 11), 702: _crash_client("Crash", "godot-game", 12)}
+    killed = []
+    kw = dict(processes=lambda: clients, age=lambda pid: 3600.0, kill=lambda pid, sig: killed.append(pid))
+    assert unreal.reap_project_crash_reporters(tmp_path, ["lantern", "godot-game", "missing"], 10, **kw) == [701]
+    assert unreal.reap_project_crash_reporters(tmp_path, ["lantern"], 0, **kw) == []
+    assert unreal.reap_project_crash_reporters(tmp_path, ["lantern"], 61, **kw) == []
+    assert killed == [701]

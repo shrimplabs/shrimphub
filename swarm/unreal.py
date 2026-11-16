@@ -274,6 +274,57 @@ NO_CRASH_REPORTER_ARGS = [
 ]
 
 
+# The crash folder a client is started with names the crashed project:
+# .../CrashReport-UE-<ProjectName>-pid-<pid>-<run uuid>/ (MacPlatformMisc.cpp).
+_CRASH_FOLDER_RE = re.compile(r"(?:Crash|Ensure)Report-UE-(.+?)-pid-\d+-")
+
+
+def reap_crash_reporters(project_names, min_age_seconds: float, *, processes=None, age=None,
+                         kill=os.kill) -> list[int]:
+    """Kill CrashReportClient processes left by crashed runs of swarm projects.
+
+    The flags above cover runs the swarm starts. An agent that starts the editor
+    itself without -unattended still gets a crash dialog nobody will answer; it
+    stays on screen for hours. Only a client for one of *project_names* (the
+    .uproject names of swarm projects) that is at least *min_age_seconds* old is
+    killed. The crash report itself stays on disk.
+    """
+    from swarm import platform as _platform
+    names = {n.lower() for n in project_names if n}
+    if not names or min_age_seconds <= 0:
+        return []
+    reaped: list[int] = []
+    for pid, command in (processes or _platform.crash_reporter_processes)().items():
+        m = _CRASH_FOLDER_RE.search(command)
+        if not m or m.group(1).lower() not in names:
+            continue
+        seconds = (age or _platform.process_age_seconds)(pid)
+        if seconds is None or seconds < min_age_seconds:
+            continue
+        try:
+            kill(pid, 9)
+            reaped.append(pid)
+        except OSError:
+            pass
+    return reaped
+
+
+def reap_project_crash_reporters(workspace, projects, minutes: float, *, processes=None, **kwargs) -> list[int]:
+    """Monitor entry point: reap for the Unreal projects among *projects* in *workspace*."""
+    from swarm import platform as _platform
+    if not minutes or minutes <= 0:
+        return []
+    clients = (processes or _platform.crash_reporter_processes)()
+    if not clients:  # the usual case: skip the project scan
+        return []
+    names = set()
+    for name in projects:
+        uproject = find_uproject(Path(workspace) / name)
+        if uproject is not None:
+            names.add(uproject.stem)
+    return reap_crash_reporters(names, float(minutes) * 60, processes=lambda: clients, **kwargs)
+
+
 def game_command(engine_root: Path, uproject: Path, state_port: int, harness_port: int, *,
                  harness: bool = False, offscreen: bool = False,
                  resolution: tuple[int, int] = (1280, 720)) -> list[str]:

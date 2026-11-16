@@ -1222,6 +1222,15 @@ def _finish_agent(agent_id: str, exit_code: int, project: Optional[str],
         _wt_meta = task_snapshot_for_completion.get("metadata") or {}
         if _wt_meta.get("worktree_path") and Path(_wt_meta["worktree_path"]).exists():
             wt_path_str, wt_branch = _wt_meta.get("worktree_path"), _wt_meta.get("worktree_branch")
+    # A game the agent launched runs in its own session and outlives it.
+    if task_id or wt_path_str:
+        try:
+            from swarm.qa_tools import kill_agent_games
+            _games = kill_agent_games(al.DATA_DIR, task_id or "", wt_path_str or "")
+            if _games:
+                print(f"[Swarm] Stopped game process(es) {_games} left by {agent_id[:8]}")
+        except Exception as _game_err:
+            print(f"[Swarm] WARNING: game cleanup failed for {agent_id[:8]}: {_game_err}")
     worktree_result = _finish_worktree_phase(
         agent_id, success, project, task_id, wt_path_str, wt_branch,
         keep_for_continuation=continuation_spawned_in_output,

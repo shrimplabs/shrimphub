@@ -45,6 +45,7 @@
   "unreal_build_jobs": 0,
   "unreal_max_editors": 2,
   "unreal_editor_idle_seconds": 600,
+  "unreal_crash_reporter_reap_minutes": 10,
   "unreal_build_host": "",
   "unreal_remote_workspace": "swarm-builds",
   "unreal_remote_engine_path": "UnrealEngine/UE_5.8",

@@ -702,6 +702,14 @@ def create_app(
             except Exception:
                 pass
 
+    def _reap_unreal_crash_reporters() -> None:
+        """Close crash dialogs left by crashed Unreal runs of swarm projects."""
+        from swarm import unreal as _unreal
+        reaped = _unreal.reap_project_crash_reporters(
+            workspace, list(project_registry.get_all()), config.get("unreal_crash_reporter_reap_minutes", 10))
+        if reaped:
+            print(f"[Monitor] Closed {len(reaped)} leftover Unreal crash reporter(s): {reaped}")
+
     _CONTAINMENT_CHECK_SECS = 30
     _last_containment_check = [0.0]
 
@@ -799,6 +807,10 @@ def create_app(
                         _sweep_orphaned_godot_processes()
                     except Exception as _godot_sweep_err:
                         print(f"[Monitor] Orphan Godot sweep error: {_godot_sweep_err}")
+                    try:
+                        _reap_unreal_crash_reporters()
+                    except Exception as _crc_err:
+                        print(f"[Monitor] Crash reporter sweep error: {_crc_err}")
 
                 # Periodic worktree cleanup: remove stale .wt-* dirs in background
                 # so it never blocks the monitor tick. Runs every 720 cycles (~1 hour).

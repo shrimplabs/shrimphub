@@ -398,6 +398,30 @@ class TestFinishAgentOrdering:
         task_idx = next(i for i, e in enumerate(completion_order) if e[0] == "task" and e[1] == "completed")
         assert agent_idx < task_idx, f"Expected agent before task; got: {completion_order}"
 
+    def test_games_left_by_the_agent_are_stopped_before_the_worktree_phase(self, isolated_db, tmp_path):
+        (tmp_path / "wt").mkdir()
+        _seed_task("t-g", metadata={"worktree_path": str(tmp_path / "wt"), "worktree_branch": "b"})
+        _seed_agent("agent-g", "t-g")
+        order = []
+
+        def worktree_phase(*a, **kw):
+            order.append("worktree")
+            return af._WorktreeFinishResult(success=True)
+
+        def kill_games(data_dir, task_id, worktree_path):
+            order.append(("games", str(data_dir), task_id, worktree_path))
+            return []
+
+        with patch("swarm.qa_tools.kill_agent_games", side_effect=kill_games), \
+             patch("swarm.agent_finish._finish_worktree_phase", side_effect=worktree_phase), \
+             patch("swarm.agent_finish._capture_project_diff_stat", return_value=""), \
+             patch("swarm.agent_finish._read_agent_token_usage", return_value=(0, 0, 0, 0, 0, "", "")), \
+             patch("swarm.agent_finish._phase_post_completion_pipeline"):
+            af._finish_agent(agent_id="agent-g", exit_code=0, project="proj", task_id="t-g",
+                             script_path=None, log_path=None)
+
+        assert order == [("games", str(tmp_path / "data"), "t-g", str(tmp_path / "wt")), "worktree"]
+
     def test_merge_conflict_requeues_without_spending_an_attempt(self, isolated_db, tmp_path):
         """The work is done; only the merge collided. The retry resolves it in
         the kept worktree, so no attempt is spent and no failure handling runs."""

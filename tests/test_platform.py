@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -151,3 +152,92 @@ def test_reap_stale_godot_only_kills_matching_project(monkeypatch, tmp_path):
     monkeypatch.setattr(qa_tools.os, "kill", lambda pid, sig: killed.append(pid))
     assert qa_tools._reap_stale_godot_for_path(str(proj)) == [201, 204]
     assert killed == [201, 204]
+
+
+# --- games left behind by a finished agent ------------------------------------
+
+def _game_registry(tmp_path, entries):
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    (data / "godot_pids.json").write_text(json.dumps(entries))
+    return data
+
+
+def _record_kills(monkeypatch, group_leaders=()):
+    """Replace every kill call qa_tools can make; no real signal is ever sent."""
+    killed = []
+    monkeypatch.setattr(qa_tools.os, "kill", lambda pid, sig: killed.append(("pid", pid)))
+    monkeypatch.setattr(qa_tools.os, "killpg", lambda pid, sig: killed.append(("group", pid)))
+    monkeypatch.setattr(qa_tools.os, "getpgid", lambda pid: pid if pid in group_leaders else 1)
+    return killed
+
+
+def test_registered_game_records_the_task_that_launched_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(qa_tools, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(qa_tools, "TASK_ID", "bug-1")
+    qa_tools._register_godot_pid(301, "/w/proj", 11009)
+    assert json.loads((tmp_path / "godot_pids.json").read_text())["301"]["task_id"] == "bug-1"
+
+
+def test_tool_context_gives_qa_tools_the_task_id(monkeypatch, tmp_path):
+    from swarm.tools._shared import ToolContext, sync_tool_context
+    monkeypatch.setattr(qa_tools, "TASK_ID", "unknown")
+    try:
+        sync_tool_context(ToolContext(workspace=tmp_path, data_dir=str(tmp_path), task_id="qa-7"))
+        assert qa_tools.TASK_ID == "qa-7"
+    finally:
+        sync_tool_context(ToolContext())
+
+
+def test_finished_agents_games_are_killed_and_others_left_alone(monkeypatch, tmp_path):
+    worktree = tmp_path / "ws" / ".wt-proj-abc"
+    (worktree / "game").mkdir(parents=True)
+    data = _game_registry(tmp_path, {
+        "401": {"project": "/w/proj", "state_port": 11009, "task_id": "qa-1"},           # by task, own session
+        "402": {"project": str(worktree / "game"), "state_port": 11011, "task_id": ""},  # bot game in the worktree
+        "403": {"project": "/w/proj", "state_port": 11013, "task_id": "qa-2"},           # another agent's
+        "404": {"project": str(worktree) + "-other", "state_port": 11015},               # sibling worktree
+        "405": {"project": "/w/proj", "state_port": 11017, "task_id": "qa-1"},           # exited; PID reused
+    })
+    monkeypatch.setattr(qa_tools, "godot_processes", lambda: {402: "godot", 403: "godot", 404: "godot"})
+    monkeypatch.setattr(qa_tools, "unreal_game_processes", lambda: {401: "UnrealEditor x.uproject -game -StatePort=11009"})
+    killed = _record_kills(monkeypatch, group_leaders={401})
+
+    assert qa_tools.kill_agent_games(data, "qa-1", str(worktree)) == [401, 402]
+    assert killed == [("group", 401), ("pid", 402)]
+    assert sorted(json.loads((data / "godot_pids.json").read_text())) == ["403", "404"]
+
+
+def test_game_cleanup_without_a_worktree_never_matches_by_path(monkeypatch, tmp_path):
+    data = _game_registry(tmp_path, {"501": {"project": "/w/proj", "state_port": 11009, "task_id": "qa-2"}})
+    monkeypatch.setattr(qa_tools, "godot_processes", lambda: {501: "godot"})
+    monkeypatch.setattr(qa_tools, "unreal_game_processes", lambda: {})
+    killed = _record_kills(monkeypatch)
+    assert qa_tools.kill_agent_games(data, "qa-1", "") == []
+    assert qa_tools.kill_agent_games(data, "", "") == []
+    assert killed == [] and "501" in json.loads((data / "godot_pids.json").read_text())
+    assert qa_tools.kill_agent_games(tmp_path / "missing", "qa-1", "") == []
+
+
+# --- crash reporter processes --------------------------------------------------
+
+def test_crash_reporter_processes_match_the_binary_not_its_arguments(monkeypatch):
+    client = "/Users/Shared/Epic Games/UE_5.8/Engine/Binaries/Mac/CrashReportClient.app/Contents/MacOS/CrashReportClient"
+    out = (
+        f"601 {client} /p/Saved/Crashes/CrashReport-UE-Jam-pid-77-ABCD/ -Unattended\n"
+        "602 tail -f /p/Saved/Logs/CrashReportClient.log\n"
+        "603 CrashReportClient-Mac-Shipping /p/Saved/Crashes/EnsureReport-UE-Jam-pid-78-EF01/\n"
+    )
+    monkeypatch.setattr(platform_mod, "is_windows", lambda: False)
+    monkeypatch.setattr(platform_mod.subprocess, "run",
+                        lambda cmd, **kw: type("R", (), {"stdout": out})())
+    assert sorted(platform_mod.crash_reporter_processes()) == [601, 603]
+
+
+def test_process_age_reads_every_ps_etime_shape(monkeypatch):
+    for etime, seconds in (("00:42", 42), ("12:05", 725), ("01:02:03", 3723), ("2-01:00:00", 176400)):
+        monkeypatch.setattr(platform_mod.subprocess, "run",
+                            lambda cmd, _e=etime, **kw: type("R", (), {"stdout": f"  {_e}\n"})())
+        assert platform_mod.process_age_seconds(1) == seconds
+    monkeypatch.setattr(platform_mod.subprocess, "run", lambda cmd, **kw: type("R", (), {"stdout": ""})())
+    assert platform_mod.process_age_seconds(1) is None
