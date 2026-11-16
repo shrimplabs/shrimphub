@@ -801,8 +801,13 @@ def call_llm(sys_prompt: str, messages: list, provider: str | None = None):
                         _thinking_blocks[idx]["signature"] = delta.get("signature", "")
 
             elif ev_type == "message_delta":
-                usage = ev.get("usage", {})
+                usage = ev.get("usage") or {}
                 tokens["output"] = usage.get("output_tokens", 0)
+                # MiniMax and the router's translated streams send 0 in
+                # message_start and the real prompt count only here.
+                tokens["input"] = usage.get("input_tokens") or tokens.get("input", 0)
+                cache_read = usage.get("cache_read_input_tokens") or cache_read
+                cache_write = usage.get("cache_creation_input_tokens") or cache_write
 
             elif ev_type == "message_stop":
                 stream_complete = True

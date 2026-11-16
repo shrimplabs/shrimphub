@@ -1526,6 +1526,35 @@ class TestCallLlm:
         assert text == "Hello!"
         assert isinstance(tokens, dict)
 
+    def _stream(self, start_usage, delta_usage):
+        import json
+        m = MagicMock(status_code=200)
+        m.iter_lines.return_value = [f"data: {json.dumps(e)}" for e in (
+            {"type": "message_start", "message": {"usage": start_usage}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": delta_usage},
+            {"type": "message_stop"},
+        )]
+        return m
+
+    def _tokens(self, start_usage, delta_usage):
+        with patch.dict(os.environ, {"MINIMAX_API_KEY": "test-key"}):
+            with patch("requests.post", return_value=self._stream(start_usage, delta_usage)):
+                return rt.call_llm("system", [{"role": "user", "content": "hi"}])[1]
+
+    def test_prompt_tokens_sent_only_in_the_final_usage_event_are_counted(self):
+        # What MiniMax and the router's translated streams send.
+        tokens = self._tokens({"input_tokens": 0, "output_tokens": 0},
+                              {"input_tokens": 210, "output_tokens": 11, "cache_read_input_tokens": 64})
+        assert (tokens["input"], tokens["output"], tokens["cache_read"]) == (210, 11, 64)
+
+    def test_prompt_tokens_from_message_start_survive_a_final_event_without_them(self):
+        tokens = self._tokens({"input_tokens": 10, "cache_read_input_tokens": 4, "cache_creation_input_tokens": 2},
+                              {"output_tokens": 5})
+        assert (tokens["input"], tokens["output"]) == (10, 5)
+        assert (tokens["cache_read"], tokens["cache_write"]) == (4, 2)
+        assert self._tokens({"input_tokens": 10}, {"input_tokens": 0, "output_tokens": 5})["input"] == 10
+
     def test_openai_format_returns_text(self):
         rt.LLM_PROVIDER = "openrouter"
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
