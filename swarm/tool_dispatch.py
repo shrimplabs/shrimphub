@@ -124,6 +124,7 @@ from swarm.qa_tools import (
 from swarm.tools.gpu_scheduler import generate_image, generate_3d_asset
 from swarm.tools.unreal_assets import unreal_build, unreal_edit_assets
 from swarm.tools.unreal_editor import unreal_editor, unreal_editor_tools
+from swarm.tools.controller_notice import report_controller_issue
 
 
 # ---------------------------------------------------------------------------
@@ -616,6 +617,7 @@ def _populate_registry():
     # --- Broadcast ---
     _reg("broadcast_read",  lambda a, ws, p: broadcast_read(a.get("tail", 50)))
     _reg("broadcast_write", lambda a, ws, p: broadcast_write(a.get("message", "")),                                        ["message"])
+    _reg("report_controller_issue", lambda a, ws, p: report_controller_issue(a.get("summary", ""), a.get("details", "")), ["summary"])
     _reg("delegate_helper", lambda a, ws, p: delegate_helper(a.get("question", ""), a.get("files", []), a.get("scope", ""), a.get("max_chars", 12000)), ["question"])
 
     # --- Game verification (all non-readonly Godot and Unreal projects) ---

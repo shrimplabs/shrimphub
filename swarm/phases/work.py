@@ -68,6 +68,7 @@ Available tools:
 - screenshot_burst(filename_prefix, count, interval) -- capture multiple screenshots
 - vision_query(image_path, question, model) -- analyze screenshots with the configured vision model
 - kill_game() -- stop the launched game (pkill/killall are blocked)
+- report_controller_issue(summary, details) -- you work through the swarm controller (these tools, the task system); if it seems to have a real bug, report it here and carry on -- do not import or patch its code
 
 When done, output: WORK_COMPLETE
 

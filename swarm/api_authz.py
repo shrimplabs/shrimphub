@@ -96,6 +96,9 @@ _AGENT_PROJECT_POST_SUBPATHS: frozenset = frozenset({
     # chooses only launch/stop and harness mode; host, ports and paths are the
     # controller's.
     "/qa-game",
+    # A suspected controller bug, appended to data/controller_issues.jsonl
+    # (swarm.controller_issues): append-only, capped per task.
+    "/controller-issue",
     # Controller-side remote compile of the agent's own worktree (unreal_build).
     "/build",
 })

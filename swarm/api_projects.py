@@ -913,6 +913,33 @@ def register_routes(app, project_registry, workspace, task_source, orchestrator,
         notes = data.get("notes", "")
         db.project_set_notes(project_name, notes)
         return jsonify({"success": True, "project": project_name, "notes": notes})
+    @app.route("/api/projects/<project_name>/controller-issue", methods=["POST"])
+    def report_controller_issue_route(project_name):
+        """An agent (or operator) reports a suspected bug in the controller.
+        Body: {"summary": str, "details": str}. Kept in data/controller_issues.jsonl."""
+        from flask import g as _g
+        from swarm import controller_issues as _issues
+        data = request.get_json(silent=True) or {}
+        principal = getattr(_g, "swarm_principal", None) or {}
+        is_agent = principal.get("kind") == "agent"
+        result = _issues.record(
+            data_dir, project=project_name, summary=data.get("summary", ""), details=data.get("details", ""),
+            task_id=str((principal.get("task_id") if is_agent else data.get("task_id")) or ""),
+            agent_id=str((principal.get("agent_id") if is_agent else "") or ""))
+        if result.get("ok"):
+            print(f"[Swarm] Controller issue reported from {project_name}: {str(data.get('summary', ''))[:120]}")
+        return jsonify(result), 200
+    @app.route("/api/controller-issues", methods=["GET"])
+    def list_controller_issues():
+        """Operator inbox: what agents reported about the controller (newest last)."""
+        from swarm import controller_issues as _issues
+        try:
+            limit = int(request.args.get("limit", 50))
+        except ValueError:
+            limit = 50
+        project = request.args.get("project", "")
+        reports = [r for r in _issues.read(data_dir) if not project or r.get("project") == project]
+        return jsonify({"count": len(reports), "issues": reports[-limit:] if limit > 0 else reports})
     @app.route("/api/projects/<project_name>/repair", methods=["POST"])
     def repair_project(project_name):
         """Surgical repair of a broken project.

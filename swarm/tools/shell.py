@@ -506,6 +506,11 @@ def _split_leading_godot_kill(cmd: str) -> str | None:
 
 
 def run_command(cmd: str, timeout: int = 120) -> dict:
+    from swarm.tools.controller_notice import with_controller_notice
+    return with_controller_notice(_run_command(cmd, timeout), cmd, _project_root())
+
+
+def _run_command(cmd: str, timeout: int = 120) -> dict:
     if _sandboxed_agent():
         rerouted = _reroute_git_network(cmd, timeout)
         if rerouted is not None:
@@ -856,6 +861,11 @@ def _reroute_git_network(cmd: str, timeout: int):
 
 
 def run_python(code: str, timeout: int = 30, stdin_text: str | None = None) -> dict:
+    from swarm.tools.controller_notice import with_controller_notice
+    return with_controller_notice(_run_python(code, timeout, stdin_text), code, _project_root())
+
+
+def _run_python(code: str, timeout: int = 30, stdin_text: str | None = None) -> dict:
     """Write a Python snippet to a temp file and execute it with the venv Python.
 
     Finds the best available interpreter: project .venv, swarm .venv, then

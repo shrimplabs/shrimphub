@@ -491,13 +491,15 @@ Agent subprocesses reach the API on `:5001` from the same host, so network origi
 - The tool layer always sends it: `swarm/tools/core.py::_api_request`, every raw `urllib` caller (`tools/tasks.py`, `agent_runtime.py`, `agent_loop_helpers.py`, `runtime_helpers.py`, `qa_tools.py`, `tools/scenario_qa.py`) and a global `urllib` opener installed in `agent_runtime.main()` (`swarm/agent_token.py`).
 - `run_command` shell children never see the token (`shell.run()` strips it) and `shell_guard` blocks `curl`/`wget` to `:5001` with any non-GET method.
 
+**Controller notice (a nudge, not a guard).** An agent that imports controller code (`import swarm...`, other than `swarm.tools.playthrough_kit`) or names its database or tokens in `run_command` / `run_python` is not refused: the call runs, and the result carries a `note` saying that this is the system guiding its work, that poking it can break its own and other agents' runs, and that a real controller bug goes to `report_controller_issue(summary, details)` (`swarm/tools/controller_notice.py`). Reports are appended to `data/controller_issues.jsonl` (3 per task; `swarm/controller_issues.py`) and read with `GET /api/controller-issues?project=&limit=`. Nothing is logged as `[GUARD]`. Agents working on the controller project itself get no notice.
+
 `swarm/api_authz.py` (`before_request` in `create_app`) classifies each request. With a valid agent token (project *P*, agent *A*):
 
 | Allowed | Denied (403 `agent token not permitted for <METHOD> <path>`) |
 |---------|------|
 | GET on `/api/tasks*`, `/api/task-lookup/*`, `/api/task-history`, `/api/dependencies*`, `/api/broadcast*`, `/api/knowledge*`, `/api/learnings*`, `/api/history`, `/api/health`, `/api/ping`, `/api/quota`, `/api/config` (secrets scrubbed), `/api/projects` (list), `/api/projects/P/...`, `/api/plans/P`, `/api/agents`, `/api/agents/A/...`, `/api/authz` | GET `/api/projects/<other>/...`, `/api/agents/<other>/...`, `/api/providers`, everything else |
 | `POST /api/tasks` (body.project == P), `POST /api/tasks/batch` (all items in P), `POST /api/tasks/batch-status` (all ids in P), `PATCH/PUT /api/tasks/<id>` (task in P, deps in P, no project move), `PUT/POST /api/tasks/<id>/dependencies`, `DELETE /api/tasks/<id>/dependencies/<dep>`, `POST /api/tasks/<id>/reset`, `/insert-after`, `/insert-before-gate`, `POST /api/dependencies/bulk` (all ops in P) | `DELETE /api/tasks/<id>`, `POST /api/tasks/import`, any task mutation touching another project |
-| `POST /api/tools/web_search`, `POST /api/tools/fetch_url` (controller-side fetch: doc allowlist + this agent's own search-result URLs), `POST /api/broadcast/P`, `POST /api/projects/P/lock|unlock|lock-conflict-handoff|notes|push|fetch` (file-lock endpoints the runtime needs), `POST /api/agents/A/*`, `/api/kill/A` | `/api/managed-projects`, `/api/provider*`, `/api/max-agents`, `/api/auto-mode`, `/api/auto-scale`, `/api/quota-limit`, `/api/qa-max-cycles`, `/api/strategy`, `/api/thinking`, `/api/mcp-servers`, `/api/adaptive-flat`, `/api/model-policy`, `/api/event-bus`, `/api/auto-replan*`, `/api/spawn*`, `/api/projects/*/spawn|restart|repair|replan|...`, `/api/agents/<other>/kill`, `/api/wizard/*`, `/api/create-project*`, gardener/librarian/cartographer/archaeologist/scheduler/meta-auditor/meta-mode, `/api/unified-chat*`, `/api/chat`, `/api/project-chat`, `/api/log-rotation*`, `POST /api/dependencies/integrity`, `POST /api/config` |
+| `POST /api/tools/web_search`, `POST /api/tools/fetch_url` (controller-side fetch: doc allowlist + this agent's own search-result URLs), `POST /api/broadcast/P`, `POST /api/projects/P/lock|unlock|lock-conflict-handoff|notes|push|fetch|controller-issue` (file-lock endpoints the runtime needs; `controller-issue` is the `report_controller_issue` tool), `POST /api/agents/A/*`, `/api/kill/A` | `/api/managed-projects`, `/api/provider*`, `/api/max-agents`, `/api/auto-mode`, `/api/auto-scale`, `/api/quota-limit`, `/api/qa-max-cycles`, `/api/strategy`, `/api/thinking`, `/api/mcp-servers`, `/api/adaptive-flat`, `/api/model-policy`, `/api/event-bus`, `/api/auto-replan*`, `/api/spawn*`, `/api/projects/*/spawn|restart|repair|replan|...`, `/api/agents/<other>/kill`, `/api/wizard/*`, `/api/create-project*`, gardener/librarian/cartographer/archaeologist/scheduler/meta-auditor/meta-mode, `/api/unified-chat*`, `/api/chat`, `/api/project-chat`, `/api/log-rotation*`, `POST /api/dependencies/integrity`, `POST /api/config` |
 
 An unknown or revoked token is always 403. Requests without a token are operator requests: unchanged in `header` mode; in `strict` mode mutations need `X-Swarm-Operator-Token` (or a login session) or get 401 (`/api/login`, `/api/logout`, `/api/session`, `POST /api/telemetry` stay open).
 
@@ -548,6 +550,7 @@ On failure: if `attempts < max_attempts`, task resets to `pending` with `metadat
 | `data/task-history.jsonl` | Write-only export log of completed/failed tasks (not source of truth -- the tasks table is the canonical record; JSONL is a fallback for pre-migration data only) |
 | `data/agent_<id>.log` | Per-agent stdout/stderr |
 | `data/agent_<id>.py` | Generated wrapper script (deleted on completion) |
+| `data/controller_issues.jsonl` | Suspected controller bugs reported by agents (`report_controller_issue`); append-only operator inbox |
 | `data/agent_<task_id>_tokens.json` | Transient token counts written by agent, read by orchestrator on finish |
 
 SQLite schema evolution: `swarm/db.py:_evolve_schema()` adds new columns to existing DBs via `ALTER TABLE` on startup -- safe to run on any DB version.
@@ -596,6 +599,7 @@ Prompt YAML files live in `prompts/`. Each maps to a task type:
 - `POST /api/auto-mode {"enabled": false}` -- disable auto-mode (manual off; quota watcher won't auto-resume)
 - `POST /api/auto-mode {"enabled": true, "suspend": true}` -- manually engage quota suspension (auto-mode stays enabled but paused; watcher lifts it automatically when quota drops below threshold)
 - `GET /api/history`
+- `GET /api/controller-issues?project=&limit=50` -- suspected controller bugs agents reported with `report_controller_issue` (operator only)
 - `GET /api/unreal-timings?project=&hours=24` -- where Unreal tasks spend time: per-step totals/median/p90 (`slot_wait`, `sync`, `compile`, `editor_script`, `editor_start`, `editor_call`, `game_ready`, each `local`/`remote`) and the costliest tasks. Source: `data/unreal_timings.jsonl`, written by the controller and agents (`swarm/unreal_timing.py`)
 
 ### Projects
