@@ -229,6 +229,16 @@ def register_routes(app, agent_tracker, orchestrator, db, data_dir, _last_monito
         task_id = agent.get("task_id", "")
         hint_path = data_dir / f"agent_{task_id}.hint"
         hint_path.write_text(message)
+        source = (getattr(g, "swarm_principal", None) or {}).get("kind") or "operator"
+        # The hint file is read once, by the agent running now. An operator's
+        # note is kept on the task so a continuation, a retry or a re-filed bug
+        # is told it too (swarm/task_history.py).
+        if source != "agent":
+            try:
+                from swarm import task_history
+                task_history.record_operator_hint(db, task_id, message, agent_id)
+            except Exception as e:
+                print(f"[Hint] could not keep the hint on task {task_id}: {e}")
         # Every operator hint is a sign the system could not do something on its
         # own; keep them as data so repeats become fixes, not habits.
         try:
@@ -238,7 +248,7 @@ def register_routes(app, agent_tracker, orchestrator, db, data_dir, _last_monito
                 "agent_id": agent_id, "task_id": task_id, "project": agent.get("project"),
                 "task_type": agent.get("task_type"), "message": message,
                 "reason": (data.get("reason") or "").strip(),
-                "source": ((getattr(g, "swarm_principal", None) or {}).get("kind") or "operator"),
+                "source": source,
             }
             with (data_dir / "hints.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(_json.dumps(record) + "\n")

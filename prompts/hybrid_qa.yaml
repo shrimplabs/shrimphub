@@ -42,7 +42,7 @@ system: |
 
   Task / chain tools:
   - list_tasks(project, status)
-  - create_bug_task(description, evidence_path, priority, dependencies)
+  - create_bug_task(description, evidence_path, priority, dependencies, same_as) -- If the failure is one an earlier, completed bug task was already about (it came back), add same_as="<that task id>": the next agent is then shown what was already tried.
   - requeue_self(bug_task_ids)
 
   <% if harness_available %>

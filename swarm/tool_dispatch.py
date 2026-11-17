@@ -669,7 +669,7 @@ def _populate_registry():
     _reg("poll_until",        lambda a, ws, p: qa_poll_until(a.get("condition_key", ""), a.get("condition_value"), a.get("timeout", 10.0), a.get("interval", 0.1), a.get("negate", False)), task_types=_QA_TYPES)
     _reg("wait_until",        lambda a, ws, p: qa_wait_until(a.get("state_key", ""), a.get("target_value"), a.get("timeout", 10.0), a.get("interval", 0.1)), task_types=_QA_TYPES)
     _reg("run_sequence",      lambda a, ws, p: qa_run_sequence(a.get("actions", [])),                      task_types=_QA_TYPES)
-    _reg("create_bug_task", lambda a, ws, p: qa_create_bug_task(a.get("description", ""), a.get("evidence_path", ""), a.get("priority", 80), a.get("dependencies", None)), task_types=_QA_TYPES)
+    _reg("create_bug_task", lambda a, ws, p: qa_create_bug_task(a.get("description", ""), a.get("evidence_path", ""), a.get("priority", 80), a.get("dependencies", None), a.get("same_as", "")), task_types=_QA_TYPES)
     _reg("requeue_self",    lambda a, ws, p: qa_requeue_self(a.get("bug_task_ids", [])),                  task_types=_QA_TYPES)
 
     # --- GPU Scheduler tools (art_pass only) ---
@@ -711,7 +711,7 @@ def _populate_registry():
         int(a.get("timeout", 5)),
     ), task_types=_HARNESS_TYPES)
     # create_bug_task + requeue_self also available in harness_qa
-    _reg("create_bug_task_harness", lambda a, ws, p: qa_create_bug_task(a.get("description", ""), a.get("evidence_path", ""), a.get("priority", 80), a.get("dependencies", None)), task_types={"harness_qa"}, aliases=["create_bug_task"])
+    _reg("create_bug_task_harness", lambda a, ws, p: qa_create_bug_task(a.get("description", ""), a.get("evidence_path", ""), a.get("priority", 80), a.get("dependencies", None), a.get("same_as", "")), task_types={"harness_qa"}, aliases=["create_bug_task"])
     _reg("requeue_self_harness",    lambda a, ws, p: qa_requeue_self(a.get("bug_task_ids", [])),                              task_types={"harness_qa"}, aliases=["requeue_self"])
 
     # --- Scenario QA tools ---

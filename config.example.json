@@ -65,6 +65,7 @@
   "task_selection_strategy": "least_recently_worked",
 
   "qa_max_cycles": 3,
+  "refile_research_threshold": 2,
   "thinking_task_types": [],
   "thinking_task_budget": 10000,
 

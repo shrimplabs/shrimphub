@@ -28,6 +28,7 @@ from swarm.agent_loop_helpers import (
     StallDetector,
     ProgressMonitor,
     record_attempt_notes,
+    record_closing_summary,
     build_wrap_up_message,
     spawn_continuation_task,
 )
@@ -851,6 +852,7 @@ class WorkPhase(Phase):
 
             if "WORK_COMPLETE" in text:
                 self.log(f"Work complete at loop {loop}")
+                record_closing_summary(messages, state.task_id, log_fn=self.log)
                 completed = True
                 break
 
@@ -1033,7 +1035,13 @@ class WorkPhase(Phase):
                 _prog_path.write_text("".join(_prog_lines))
             except Exception as _pe:
                 self.log(f"[Continuation] Could not write progress file: {_pe}")
-            _cont_id = spawn_continuation_task(
+            # Leave what this attempt learned on the task: a retry reads it as
+            # its own notes, a continuation as "what the agent before you left"
+            # (swarm/task_history.py) -- its description carries only two
+            # 400-character message tails. Before the continuation exists, so
+            # the notes are there whenever it is spawned.
+            record_attempt_notes(messages, state.task_id, log_fn=self.log, provider=provider)
+            spawn_continuation_task(
                 task_id=state.task_id,
                 task_type=state.task_type,
                 task_desc=state.objective or state.description,
@@ -1046,9 +1054,5 @@ class WorkPhase(Phase):
                 worktree_branch=getattr(rt, "WORKTREE_BRANCH", "") or "",
                 log_fn=self.log,
             )
-            if not _cont_id:
-                # No continuation (chain end / unmanaged): this task will be
-                # retried from scratch -- leave it what this attempt learned.
-                record_attempt_notes(messages, state.task_id, log_fn=self.log, provider=provider)
 
         return state

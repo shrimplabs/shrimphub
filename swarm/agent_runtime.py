@@ -25,7 +25,7 @@ import urllib.request as _ur
 from swarm.agent_token import agent_auth_headers
 from pathlib import Path
 from swarm import constants
-from swarm.agent_loop_helpers import ProgressMonitor, StallDetector, compact_conversation, build_wrap_up_message, spawn_continuation_task, project_is_unmanaged, record_attempt_notes  # noqa: E402
+from swarm.agent_loop_helpers import ProgressMonitor, StallDetector, compact_conversation, build_wrap_up_message, spawn_continuation_task, project_is_unmanaged, record_attempt_notes, record_closing_summary  # noqa: E402
 from swarm.llm_utils import call_llm, parse_tool_calls, MCPClient  # noqa: E402
 from swarm import qa_tools  # noqa: E402
 
@@ -1926,6 +1926,8 @@ Say TASK_COMPLETE only when every .gd file outside ignored dirs is under {MAX_LI
         return 0
     if task_complete_hit:
         log("Task complete!")
+        if not lock_handoff_hit:
+            record_closing_summary(conversation, TASK_ID, log_fn=log)
         _unlock_claimed_files()
         print(json.dumps({"status": "success", "project": PROJECT, "task_id": TASK_ID,
                           "input_tokens": total_input_tokens, "output_tokens": total_output_tokens}))

@@ -45,6 +45,33 @@ def register_routes(app, task_source, db, workspace, config=None):
             return {}
         return experiment
 
+    def _history_metadata(task_id: str, project_name: str, task_type: str, description: str, metadata) -> dict:
+        """A new bug that reports a failure already worked on is linked to the
+        earlier report (swarm/task_history.py); the links are computed here,
+        never taken from the request."""
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        try:
+            from swarm import task_history
+            return task_history.stamp_refile(db, {
+                "id": task_id, "project": project_name, "type": task_type,
+                "description": description, "metadata": metadata,
+            })
+        except Exception as e:
+            print(f"[TaskHistory] could not check {task_id} against earlier reports: {e}")
+            for key in ("refiled_from", "possible_refile_of", "refile_count"):
+                metadata.pop(key, None)
+            return metadata
+
+    def _research_first(task_id: str):
+        """A failure that keeps coming back gets a research task before the next attempt."""
+        try:
+            from swarm import task_history
+            threshold = (config or {}).get("refile_research_threshold", task_history.REFILE_RESEARCH_THRESHOLD)
+            return task_history.maybe_research_first(db, task_id, threshold, config=config)
+        except Exception as e:
+            print(f"[TaskHistory] could not queue research before {task_id}: {e}")
+            return None
+
     def _stamp_experiment_metadata(project_name: str, metadata: dict | None) -> dict:
         """Apply project-level experiment metadata to newly-created tasks.
 
@@ -384,14 +411,20 @@ def register_routes(app, task_source, db, workspace, config=None):
             status="pending",
             max_attempts=data.get("max_attempts", 3),
             dependencies=deps,
-            metadata=_stamp_experiment_metadata(project_name, data.get("metadata", {})),
+            metadata=_stamp_experiment_metadata(project_name, _history_metadata(
+                task_id, project_name, task_type, data.get("description", ""), data.get("metadata", {}))),
             acceptance_test=data.get("acceptance_test")
         )
         try:
             task_source.add_task(task)
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
+        research_first = _research_first(task.id)
+        if research_first:
+            task = task_source.get_task(task.id) or task
         resp = {"task": task.to_dict()}
+        if research_first:
+            resp["research_first"] = research_first
         if warning:
             resp["warning"] = warning
         return jsonify(resp)
@@ -510,7 +543,9 @@ def register_routes(app, task_source, db, workspace, config=None):
                 status="pending",
                 max_attempts=item.get("max_attempts", 3),
                 dependencies=deps,
-                metadata=_stamp_experiment_metadata(item.get("project") or default_project, item.get("metadata", {})),
+                metadata=_stamp_experiment_metadata(item.get("project") or default_project, _history_metadata(
+                    task_id, item.get("project") or default_project, item.get("type", "feature"),
+                    item.get("description", ""), item.get("metadata", {}))),
                 acceptance_test=item.get("acceptance_test"),
             )
             try:
@@ -520,8 +555,11 @@ def register_routes(app, task_source, db, workspace, config=None):
                 return jsonify({"error": str(e), "task_id": task_id, "index": i}), 400
             added.append(task.id)
 
+        research_first = {tid: rid for tid, rid in ((tid, _research_first(tid)) for tid in added) if rid}
         id_map = {str(i): tid for i, tid in enumerate(task_ids) if tid}
         resp = {"created": len(added), "ids": added, "id_map": id_map}
+        if research_first:
+            resp["research_first"] = research_first
         if warnings:
             resp["warnings"] = warnings
         return jsonify(resp)

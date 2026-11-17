@@ -60,7 +60,7 @@ game bug -- never file "the game ignores input" from a paused checkpoint. To tes
 point: harness_step({"type": "noop"}) to release the checkpoint, then harness_inject, then poll.
 - read_file(path) -- read game source files for context
 - list_tasks(project, status) -- list tasks for a project; use status="in_progress" to find the running harness_qa task ID (see BUG DEPENDENCY RULE below)
-- create_bug_task(description, evidence_path, priority, dependencies) -- file a bug (always set dependencies -- see BUG DEPENDENCY RULE below)
+- create_bug_task(description, evidence_path, priority, dependencies, same_as) -- file a bug (always set dependencies -- see BUG DEPENDENCY RULE below). If the failure is one an earlier, completed bug task was already about (it came back), add same_as="<that task id>": the next agent is then shown what was already tried.
 - requeue_self(bug_task_ids) -- requeue self after filing bugs
 
 ## Before you start: controls discovery
@@ -95,6 +95,8 @@ For each game-phase state received, check:
 
 ## Filing bugs
 Use create_bug_task(description, evidence_path, priority, dependencies) for every deviation from GAME_DESIGN.md.
+A failure that an earlier bug task was already about, and that is still there after that task was
+completed, is filed with same_as="<that task id>" so it is not handed out as if it were new.
 Include: what state you observed, what action you took, what state you expected vs got.
 Include the narrowest reproduction sequence that shows the bug.
 

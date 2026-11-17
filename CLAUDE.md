@@ -277,6 +277,16 @@ Dedupe guard: only one pending/in_progress research feeder per original task ID.
 #### Exhaustion → cancel (QA/research/plan types)
 Task types with `on_exhaust: "cancel"` in escalation policy (qa, harness_qa, hybrid_qa, scenario_qa, research, plan, project_plan, art_pass, audit) simply stay `failed` -- no feeder spawned. QA agents use their own `requeue_self()` mechanism.
 
+#### A failure that comes back (task history)
+A QA bug that is "fixed", completed and then filed again is a new task, so the retry tiers above never see it: each agent starts from the description alone and repeats the last one's fix (Switchyard, 2026-11-17: a harness artefact was "fixed" in the game three times). `swarm/task_history.py` carries the history across tasks:
+
+- **The link.** QA's `create_bug_task(..., same_as="<earlier bug id>")` sends `metadata.refiled_from`. The controller checks it when the task is created (`stamp_refile`, called from `POST /api/tasks` and `/api/tasks/batch`): it must name a bug of the same project whose whole family (the report plus its continuations and lock follow-ups) is `completed`; anything else is dropped and the tool result tells QA. Without `same_as`, the bugs the filing QA run follows (its dependencies; `metadata.filed_by_task`) are compared by description and a clear best match is recorded as `possible_refile_of` -- a guess, worded as one in the prompt. `refile_count` is always computed by the controller, never taken from the request.
+- **What the next agent is shown** (`prompt_block`, prepended in `generate_task_script`): for each earlier report, what was changed (diff stat + commit), what its agent said when it finished (`metadata.closing_summary`, the last assistant message of a completed run, no LLM call), its attempt notes and any operator hints; then three steps -- work out whether this project's code can cause the failure at all, try something different if it can, end with `report_blocked` if it cannot. A continuation gets "what the agent before you left" the same way, and a QA re-run gets the list of bugs it follows with the `same_as` instruction (`rerun_block`).
+- **Operator hints are kept.** `POST /api/agents/<id>/hint` from an operator is also stored on the task (`metadata.operator_hints`, last 5), so a retry or continuation still sees it. Hints sent with an agent token are not stored.
+- **Research first.** At `refile_count >= refile_research_threshold` (default 2: the second time it comes back) `maybe_research_first` puts a research feeder in front of the new bug with one question: can this be fixed inside the project at all? It uses the ordinary feeder plumbing (`feeds_into_task_id`, `_apply_research_feeder_result`), so the answer arrives as `research_context` and the bug then runs once. The create response carries `research_first`.
+
+`prompts/common/coding_agent_identity.md` ("your sole deliverable is modified source code") names the one exception: a cause outside the project, or a missing tool, ends with `report_blocked`, not a workaround.
+
 #### Game-vs-bot balance check
 A playthrough bot that keeps failing may be facing an unwinnable game (`swarm/balance_check.py`). Each bot run is logged as a `PLAYTHROUGH_RUN:` line; at finish every bot-chain agent's best run goes to `data/playthrough_progress.jsonl` (chain = the `playthrough-auto-*` root, followed through retries, continuations and legacy recovery). When 3 agents in a row set no new high-water mark, a `balance-check-*` bug task (`prompts/common/balance_check.md`) is inserted before the bot's next node: it models the game's best case in `tools/balance_sim.py`, and if a perfect player cannot win with margin it retunes one or two numbers itself (no mechanic changes; GAME_DESIGN.md gets a dated "Balance decisions" entry). Its `BALANCE_REPORT.md` becomes the bot's `research_context`. Auto-spawned bots get one check up front unless the project already has a report. Cap: 2 checks per chain.
 
@@ -406,6 +416,7 @@ Meta-agents are background agents that maintain and improve the swarm itself. Th
 | `task_selection_strategy` | `"least_recently_worked"` | Task picker |
 | `auto_replan_projects` | `[]` | Projects that auto-spawn `project_plan` when task queue empties |
 | `qa_max_cycles` | `3` | Max times a QA agent may requeue itself before stopping |
+| `refile_research_threshold` | `2` | How many times a QA bug may come back after being completed before a research task runs first, asking whether it is fixable inside the project (`swarm/task_history.py`). `0` = off |
 | `meta_investigation` | `true` | **EXPERIMENT** -- fires an out-of-band LLM investigator when the same error repeats 3+ times; injects a hint into the agent context. Set `false` to disable. |
 | `meta_investigation_provider` | `""` | LLM provider used for investigation calls (defaults to the main provider; set to `"claude"` etc. to override) |
 | `thinking_task_types` | `[]` | Task types that get thinking enabled (e.g. `["bug", "qa"]`) |
@@ -542,7 +553,7 @@ class Task:
     status: str          # pending | in_progress | completed | failed
     attempts: int        # incremented on each failure
     max_attempts: int    # default 3; recovery task spawned after this many failures
-    metadata: dict       # last_failure, failure_attempt, diff_stat, is_recovery_task, qa_cycle, blocked_report (held until an operator releases it), etc.
+    metadata: dict       # last_failure, failure_attempt, diff_stat, is_recovery_task, qa_cycle, blocked_report (held until an operator releases it), refiled_from / possible_refile_of / refile_count, closing_summary, operator_hints, etc.
     dependencies: list   # task IDs that must complete first (or be absent from DB)
     run_after: str       # optional ISO datetime; task skipped until this time
 ```
@@ -792,7 +803,7 @@ Vision tools live in `swarm/qa_tools.py` and `swarm/vision.py`. The vision backe
 | `{"command":"screenshot_b64"}` | `{"image_base64":"<png>"}` |
 | `{"command":"input","type":"click","x":N,"y":N}` | Inject mouse click |
 | `{"command":"input","type":"action","action":"ui_accept"}` | Inject Godot action |
-| `{"command":"press_button","id":"..."}` | Find button by node name **or `qa_label` metadata**, fire it |
+| `{"command":"press_button","id":"..."}` | Find button by node name **or `qa_label` metadata**, fire it. Fires even when the button is hidden or disabled; the reply then says so (`button_hidden` / `button_disabled`) |
 | `{"command":"a11y_tree"}` | Flat list of all visible interactive UI elements |
 
 ### StateServer `state` response shape
@@ -849,6 +860,16 @@ Roles: `button` (any BaseButton subclass), `label`, `input`, `progressbar`, `sli
 `StateServer` injects mouse clicks via `Input.parse_input_event` -- **not** via `DisplayServer.window_move_to_foreground()` or `Window.grab_focus()`. Those calls require macOS window focus and silently no-op when the screen is locked.
 
 **Never add focus calls to the click path.** Action/keyboard events work regardless of screen lock.
+
+### The harness says what it could not do
+
+A QA agent cannot tell "the game ignored my input" from "the harness never delivered it", and files the second as a game bug that no game change can fix. So the harness reports its own limits in the reply (Godot autoloads, `swarm/qa_tools.py` and the Unreal SwarmQA plugin alike; full rules in `docs/game_test_harness_spec.md`):
+
+- `state` carries `paused` and `in_checkpoint`. `input`, `play_macro` and `press_button` sent while the TestHarness holds the game at a checkpoint reply with `in_checkpoint: true` and a `note`: a paused game drops gameplay input, release it with `harness_step` and send again.
+- Harness tools connect to their own game's port only, never a neighbouring one (those are other agents' games).
+- `harness_launch_game` starts the game with a renderer so screenshots have pixels, also with the screen locked; it goes `--headless` only when there is no display, and a headless game answers a screenshot request with an error that says so. The game's output goes to `/tmp/godot-harness-<project>-<state_port>.log`.
+- `a11y_tree` lists only elements visible in the tree; a drag replies after the release.
+- The monitor's orphan sweep (`api.py::_sweep_orphaned_godot_processes`) kills a game on the swarm's ports (11009-11209) only when no live agent owns it: a live agent is its ancestor at any depth, or its command line names a live agent's worktree (`platform.orphaned_game_pids`). A game started through a shell wrapper is no longer killed under its agent.
 
 ### What game projects must implement for QA to work well
 

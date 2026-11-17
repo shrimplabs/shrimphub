@@ -374,6 +374,51 @@ def record_attempt_notes(conversation: list, task_id: str, log_fn=log, provider:
         return None
 
 
+CLOSING_SUMMARY_CHARS = 1200
+_CLOSING_SUMMARY_MIN_CHARS = 40
+_TOOL_CALL_BLOCK_RE = re.compile(
+    r"(?:\[TOOL_CALL\]|<tool_call>).*?(?:\[/TOOL_CALL\]|</tool_call>)", re.DOTALL)
+
+
+def closing_summary_text(conversation: list) -> str:
+    """What the agent said as it finished: its last message with the completion
+    marker and tool calls removed. A bare marker falls back to the message before."""
+    for message in reversed(conversation or []):
+        if message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        text = content if isinstance(content, str) else str(content or "")
+        text = _TOOL_CALL_BLOCK_RE.sub("", text)
+        text = re.sub(r"\b(?:WORK_COMPLETE|TASK_COMPLETE)\b", "", text).strip()
+        if len(text) >= _CLOSING_SUMMARY_MIN_CHARS:
+            return text[:CLOSING_SUMMARY_CHARS]
+    return ""
+
+
+def record_closing_summary(conversation: list, task_id: str, log_fn=log) -> str | None:
+    """Keep the agent's closing message on the task (metadata.closing_summary).
+
+    A completed task otherwise leaves only a diff stat. When QA files the same
+    failure again, the next agent is shown what this one believed it had fixed
+    (swarm/task_history.py). No LLM call; best effort.
+    """
+    try:
+        summary = closing_summary_text(conversation)
+        if not summary:
+            return None
+        from swarm.runtime_helpers import _api_get_json, _api_patch_json
+        task = _api_get_json(f"/api/tasks/{task_id}")
+        task = task.get("task", task)
+        meta = dict(task.get("metadata") or {})
+        meta["closing_summary"] = summary
+        _api_patch_json(f"/api/tasks/{task_id}", {"metadata": meta})
+        log_fn(f"[ClosingSummary] Kept {len(summary)} chars for whoever works on this next")
+        return summary
+    except Exception as e:
+        log_fn(f"[ClosingSummary] Could not record: {e}")
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Context Compaction
 # ---------------------------------------------------------------------------

@@ -1708,8 +1708,14 @@ def qa_run_sequence(actions: list) -> dict:
 # QA task creation
 # ---------------------------------------------------------------------------
 
-def qa_create_bug_task(description: str, evidence_path: str = "", priority=80, dependencies: list = None) -> dict:
-    """Create a bug task in the swarm controller for a QA-discovered issue."""
+def qa_create_bug_task(description: str, evidence_path: str = "", priority=80, dependencies: list = None,
+                       same_as: str = "") -> dict:
+    """Create a bug task in the swarm controller for a QA-discovered issue.
+
+    `same_as` names an earlier bug task whose failure this is: it was worked on,
+    marked completed, and the failure is still there. The controller checks the
+    link and shows the next agent what was already tried (swarm/task_history.py).
+    """
     import urllib.request as _ur
     _priority_map = {"high": 80, "medium": 50, "low": 30, "critical": 100}
     if isinstance(priority, str):
@@ -1726,8 +1732,11 @@ def qa_create_bug_task(description: str, evidence_path: str = "", priority=80, d
         "description": full_desc,
         "dependencies": dependencies or [],
         "max_attempts": 3,
-        "metadata": {"created_by": "qa_agent"},
+        "metadata": {"created_by": "qa_agent", "filed_by_task": TASK_ID},
     }
+    same_as = str(same_as or "").strip()
+    if same_as:
+        task["metadata"]["refiled_from"] = same_as
     try:
         body = json.dumps(task).encode()
         req = _ur.Request(
@@ -1738,7 +1747,18 @@ def qa_create_bug_task(description: str, evidence_path: str = "", priority=80, d
         with _ur.urlopen(req, timeout=10) as resp:
             result = json.loads(resp.read())
         log(f"Created bug task {task_id}")
-        return {"ok": True, "task_id": task_id, "result": result}
+        out = {"ok": True, "task_id": task_id, "result": result}
+        created_meta = ((result.get("task") or {}).get("metadata") or {}) if isinstance(result, dict) else {}
+        if created_meta.get("refiled_from"):
+            out["same_as"] = created_meta["refiled_from"]
+        elif same_as:
+            out["note"] = (
+                f"The bug was filed, but same_as was not recorded: {same_as} is not a finished bug task "
+                "of this project. Use the id of the earlier bug report exactly as listed."
+            )
+        if isinstance(result, dict) and result.get("research_first"):
+            out["research_first"] = result["research_first"]
+        return out
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

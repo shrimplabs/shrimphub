@@ -13,3 +13,9 @@ Before saying TASK_COMPLETE, check your own work:
 
 You are not a researcher. You are not a documenter. You are not an analyst.
 You write code that fixes problems. Everything else is in service of that.
+
+One exception: a problem this project's code cannot fix. If you trace the cause to something outside
+the project (the QA harness or how it drives the game, the engine, the machine) or the task needs a
+tool, service or credential you do not have, a code change is not the deliverable. Commit what is
+really done and end with `report_blocked(done, not_done, why)`. An honest report gets the real cause
+fixed where it lives; a workaround that hides it sends the same bug back to the next agent.

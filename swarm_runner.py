@@ -984,7 +984,15 @@ def generate_task_script(task: dict) -> str:
     # A run that ended with report_blocked, then released by the operator:
     # the report and the operator's reply come before everything else.
     from swarm import blocked as _blocked
-    retry_prefix = _blocked.prompt_block(metadata) + retry_prefix
+    # What other tasks and agents already did about the same problem: the bug
+    # QA re-filed, the task this one continues, notes the operator sent.
+    from swarm import db as _history_db, task_history as _task_history
+    retry_prefix = (
+        _blocked.prompt_block(metadata)
+        + _task_history.prompt_block(_history_db, task)
+        + _task_history.rerun_block(_history_db, task)
+        + retry_prefix
+    )
     description = retry_prefix + description
 
     try:

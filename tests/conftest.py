@@ -5,6 +5,7 @@ Fixtures defined here (conftest.py) are automatically discovered by pytest.
 Helper functions and mock data live in conftest_dashboard.py.
 """
 import copy
+import importlib
 import functools
 import inspect
 import os
@@ -136,6 +137,28 @@ def _reset_agent_runtime_globals(tmp_path):
     yield
     for k, v in snapshot.items():
         setattr(rt, k, v)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_closing_summary(monkeypatch):
+    # A run that ends with WORK_COMPLETE / TASK_COMPLETE writes its closing
+    # summary to the task through the API on API_PORT -- the live controller's
+    # port when one is running. Tests that drive a loop to completion must not
+    # reach it; tests of the summary itself call agent_loop_helpers directly.
+    for name in ("swarm.phases.work", "swarm.agent_runtime"):
+        try:
+            module = importlib.import_module(name)
+        except Exception:
+            continue
+        monkeypatch.setattr(module, "record_closing_summary", lambda *a, **k: None, raising=False)
+    # Same for the notes a work phase distils at its loop limit (an LLM call
+    # plus a task PATCH).
+    try:
+        from swarm.phases import work as _work
+        monkeypatch.setattr(_work, "record_attempt_notes", lambda *a, **k: None, raising=False)
+    except Exception:
+        pass
+    yield
 
 
 @pytest.fixture(autouse=True)

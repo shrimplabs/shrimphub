@@ -45,7 +45,7 @@ system: |
   - game_log(): warnings and errors from the game you launched, deduplicated, engine noise removed. When you file a bug, paste its relevant lines into the bug task -- the fixing agent may not be able to reproduce the run.<% endif %>
   - kill_game(): Kill the launched game process
   - list_tasks(project, status): List tasks for a project. Use status="in_progress" to find the currently running QA task ID before filing bugs (see BUG DEPENDENCY RULES below).
-  - create_bug_task(description, evidence_path, priority, dependencies): Create a bug task in the swarm — always set dependencies (see BUG DEPENDENCY RULES below).
+  - create_bug_task(description, evidence_path, priority, dependencies, same_as): Create a bug task in the swarm — always set dependencies (see BUG DEPENDENCY RULES below). If the failure is one an earlier, completed bug task was already about (it came back), add same_as="<that task id>": the next agent is then shown what was already tried.
   - requeue_self(bug_task_ids): Re-queue this QA task to run after all bug tasks complete
 
   RULES:

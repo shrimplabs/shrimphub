@@ -1,0 +1,172 @@
+{
+ "_about": "The QA bug reports of the Switchyard run (2026-11-17), with the tasks that carried them on and the QA runs that filed them. Two of the six reports were the same failure coming back (30daff9a92fa after e85b2a2143b9, 298d52bdef8d after 8a5d28a4eb23).",
+ "tasks": [
+  {
+   "id": "switchyard-qa-d23a",
+   "project": "switchyard",
+   "type": "harness_qa",
+   "status": "completed",
+   "priority": 75,
+   "description": "Sprint gate QA: launch the game, verify CF-1 Boot and CF-2 Visual Presence flows from PROJECT_CLOSURE.md pass. Verify the core gameplay loop is functional. File bug tasks for any regressions found.",
+   "dependencies": [
+    "switchyard-pol-d23a"
+   ],
+   "metadata": {},
+   "created": "2026-11-16T19:26:35.343185"
+  },
+  {
+   "id": "qa-bug-switchyard-8a5d28a4eb23",
+   "project": "switchyard",
+   "type": "bug",
+   "status": "completed",
+   "priority": 80,
+   "description": "Core mouse control is non-functional: left-clicking a visible switch does not toggle it, contrary to GAME_DESIGN.md (\"Left-click a switch to toggle it\").\n\nObserved state: level 1, status=playing, switch_1 visible at bounds [303,343,34,34]. Reproduced twice from a clean launch: send a real mouse down/up at the button center (320,360) 0.5 s after starting via ui_accept, then poll while the level is still running. Expected switch_1 position to change 0 -> 1; observed switch_1 remained 0 both times. The following blue train was consequently routed onto switch_to_red. Direct signal-based button injection does toggle the graph, isolating the failure to normal mouse hit-testing.\n\nLikely source cause: /root/Main/HUD/Root is an always-visible, full-viewport Control with default mouse_filter=STOP on CanvasLayer 10, above the Yard switch Buttons, so it intercepts switch clicks. Narrow reproduction: fresh boot -> ui_accept -> wait 0.5 -> mouse click (320,360) -> poll switches. This fails consistently across two clean reproductions.\n\nEvidence screenshot: /Users/op/workspace/.wt-switchyard-ea5873d5/scenes/hud.tscn",
+   "dependencies": [
+    "switchyard-qa-d23a"
+   ],
+   "metadata": {},
+   "created": "2026-11-17T01:19:56.034019"
+  },
+  {
+   "id": "qa-bug-switchyard-e85b2a2143b9",
+   "project": "switchyard",
+   "type": "bug",
+   "status": "completed",
+   "priority": 50,
+   "description": "QA screenshot capture is unavailable, preventing pixel-level CF-2 Visual Presence verification. From a live --test-harness launch, both screenshot paths fail: harness_take_screenshot returns {\"ok\": false, \"error\": \"no image in response\"}, while StateServer {\"command\":\"screenshot_b64\"} returns {\"error\": \"could not get image from viewport\"}. Expected: a PNG screenshot of the title/gameplay viewport for visual evidence. Reproduction: launch the game with --test-harness, reach the title screen, request a screenshot through either capture path, then repeat after starting gameplay. This is a test-infrastructure/visual-verification issue rather than a gameplay-rules defect; structured scene-tree visibility and bounds were therefore used for the structural visual-presence check.\n\nEvidence screenshot: /Users/op/workspace/.wt-switchyard-ea5873d5/autoload/state_server.gd",
+   "dependencies": [
+    "switchyard-qa-d23a"
+   ],
+   "metadata": {},
+   "created": "2026-11-17T01:28:36.514482"
+  },
+  {
+   "id": "qa-switchyard-rerun-4258be4aae91",
+   "project": "switchyard",
+   "type": "harness_qa",
+   "status": "completed",
+   "priority": 60,
+   "description": "QA re-run for switchyard after bug fixes (cycle 1/3)",
+   "dependencies": [
+    "qa-bug-switchyard-8a5d28a4eb23",
+    "qa-bug-switchyard-e85b2a2143b9",
+    "switchyard-pol-d23a"
+   ],
+   "metadata": {},
+   "created": "2026-11-17T01:28:52.815227"
+  },
+  {
+   "id": "qa-bug-switchyard-a078515f128c",
+   "project": "switchyard",
+   "type": "bug",
+   "status": "completed",
+   "priority": 50,
+   "description": "Accessibility tree incorrectly reports controls under hidden HUD overlays as visible. Reproduction: in Switchyard Main/Level 2, inspect the regular scene tree (TitleScreen, LevelCompleteScreen, DefeatScreen, and VictoryScreen parent Controls are all visible=false), then send StateServer command {command:\"a11y_tree\"}. The response still contains TitleScreen/StartButton, LevelCompleteScreen/NextButton, DefeatScreen/RetryButton, and VictoryScreen/Title, each with visible=true, because StateServer._collect_a11y_nodes() checks only node.visible and not is_visible_in_tree(). Expected: only controls effectively visible in the current UI state should be included/marked visible. Actual: hidden modal/title/victory descendants are exposed as visible and interactive.",
+   "dependencies": [
+    "qa-switchyard-rerun-4258be4aae91"
+   ],
+   "metadata": {},
+   "created": "2026-11-17T06:07:39.644109"
+  },
+  {
+   "id": "qa-bug-switchyard-30daff9a92fa",
+   "project": "switchyard",
+   "type": "bug",
+   "status": "completed",
+   "priority": 80,
+   "description": "Pixel screenshot capture still fails in the running headless QA session despite the prior capture fix. Reproduction 1: call harness_take_screenshot(filename=\"switchyard_qa_a11y_defeat.png\") while the game is running/paused at a gameplay checkpoint; response is {\"ok\":false,\"error\":\"no image in response\"}. Reproduction 2: send StateServer command {\"command\":\"screenshot_b64\"}; the request times out. Expected: a valid PNG/base64 payload and a saved evidence file. Actual: no image is returned and the capture endpoint times out, so CF-2 pixel/visual-presence verification remains blocked. Inspect autoload/state_server.gd screenshot path and scripts/screenshot_capture.gd/helper behavior under the live headless process.",
+   "dependencies": [
+    "qa-switchyard-rerun-4258be4aae91"
+   ],
+   "metadata": {},
+   "created": "2026-11-17T06:08:09.986827"
+  },
+  {
+   "id": "qa-bug-switchyard-298d52bdef8d",
+   "project": "switchyard",
+   "type": "bug",
+   "status": "completed",
+   "priority": 60,
+   "description": "StateServer mouse-click injection double-toggles a Switchyard switch button, leaving its state unchanged. Reproduction 1 (clean Level 1): inject one click at the visible switch_1 center (320,360) while switch_1=0; polling immediately afterward reports switch_1=0, although one press must toggle it to 1. Reproduction 2: set switch_1=1 with physical key '1', inject one click at (320,360), and poll; switch_1 remains 1 instead of becoming 0. The narrowest sequence is a single StateServer click command followed by a state poll. Both reproductions show zero net toggle. Likely cause in autoload/state_server.gd: _inject_click() calls _push_input_event(), which dispatches the same event through both viewport.push_input(event, true) and Input.parse_input_event(event), causing Button.pressed/_toggle_switch() to run twice. This makes the QA mouse-control path nonfunctional even though direct button emission and physical keyboard input work.\n\nEvidence screenshot: autoload/state_server.gd",
+   "dependencies": [
+    "qa-switchyard-rerun-4258be4aae91"
+   ],
+   "metadata": {},
+   "created": "2026-11-17T06:13:28.538864"
+  },
+  {
+   "id": "qa-switchyard-rerun-ce7d2f7706ba",
+   "project": "switchyard",
+   "type": "harness_qa",
+   "status": "completed",
+   "priority": 60,
+   "description": "QA re-run for switchyard after bug fixes (cycle 2/3)\n\n---\nCONTEXT FROM UPSTREAM AGENT (task bug-920597800-127888):\nScreenshot capture is fixed and verified: StateServer now waits up to 500 ms for delayed request-first commands and buffers split TCP command packets (commits 5dfb567, 4f9ebcc, c61e139). Live headless screenshot_b64 returns valid title/gameplay PNGs via the windowed helper and a saved PNG was visually verified. QA re-run should expect a PNG payload rather than a timeout/no-image response.\n---\n",
+   "dependencies": [
+    "qa-bug-switchyard-a078515f128c",
+    "bug-920597800-127888",
+    "task-1b4445e3285e",
+    "playthrough-auto-switchyard-1794896951"
+   ],
+   "metadata": {},
+   "created": "2026-11-17T06:16:06.914746"
+  },
+  {
+   "id": "task-1b4445e3285e",
+   "project": "switchyard",
+   "type": "bug",
+   "status": "completed",
+   "priority": 60,
+   "description": "CONTINUATION of task qa-bug-switchyard-298d52bdef8d after lock conflict.\n\nORIGINAL TASK OBJECTIVE (qa-bug-switchyard-298d52bdef8d):\nStateServer mouse-click injection double-toggles a Switchyard switch button, leaving its state unchanged. Reproduction 1 (clean Level 1): inject one click at the visible switch_1 center (320,360) while switch_1=0; polling immediately afterward reports switch_1=0, although one press must toggle it to 1. Reproduction 2: set switch_1=1 with physical key '1', inject one click at (320,360), and poll; switch_1 remains 1 instead of becoming 0. The narrowest sequence is a single StateServer click command followed by a state poll. Both reproductions show zero net toggle. Likely cause in autoload/state_server.gd: _inject_click() calls _push_input_event(), which dispatches the same event through both viewport.push_input(event, true) and Input.parse_input_event(event), causing Button.pressed/_toggle_switch() to run twice. This makes the QA mouse-control path nonfunctional even though direct button emission and physical keyboard input work.\n\nEvidence screenshot: autoload/state_server.gd\n\nThis work was blocked because `autoload/state_server.gd` is currently owned by sibling task `qa-bug-switchyard-a078515f128c`.\nContinue this task only after `qa-bug-switchyard-a078515f128c` completes. Re-check HEAD first: the sibling may have already satisfied part of the requirement.\nIf the needed change is already present, validate and finish without duplicating work.",
+   "dependencies": [
+    "qa-switchyard-rerun-4258be4aae91",
+    "qa-bug-switchyard-a078515f128c"
+   ],
+   "metadata": {
+    "lock_conflict_followup_for": "qa-bug-switchyard-298d52bdef8d"
+   },
+   "created": "2026-11-17T06:20:03.074068"
+  },
+  {
+   "id": "bug-920597800-127888",
+   "project": "switchyard",
+   "type": "bug",
+   "status": "completed",
+   "priority": 80,
+   "description": "CONTINUATION of task qa-bug-switchyard-30daff9a92fa (hit loop limit mid-task).\n\nOriginal task: Pixel screenshot capture still fails in the running headless QA session despite the prior capture fix. Reproduction 1: call harness_take_screenshot(filename=\"switchyard_qa_a11y_defeat.png\") while the game is running/paused at a gameplay checkpoint; response is {\"ok\":false,\"error\":\"no image in response\"}. Reproduction 2: send StateServer command {\"command\":\"screenshot_b64\"}; the request times out. Expected: a valid PNG/base64 payload and a saved evidence file. Actual: no image is returned and the capture endpoint times out, so CF-2 pixel/visual-presence verification remains blocked. Inspect autoload/state_server.gd screenshot path and scripts/screenshot_capture.gd/helper behavior under the live headless process.\n\nThe previous agent ran out of loops. It committed partial progress. Read _swarm_progress.md in the project root for full context on what was done.\nThen run the validation check to see what still needs fixing and continue.\n\nLast agent progress:\n[TOOL_CALL]{\"tool\": \"read_file_range\", \"args\": {\"path\": \"/Users/op/workspace/.wt-switchyard-b0cbcd26/autoload/state_server.gd\", \"start_line\": 104, \"end_line\": 140}}\n[/TOOL_CALL]\n---\nNow let me look at the `_dispatch` default branch \u2014 I suspect a partial-line parsing bug causing the timeout:[TOOL_CALL]{\"tool\": \"read_file_range\", \"args\": {\"path\": \"/Users/op/workspace/.wt-switchyard-b0cbcd26/autoload/state_server.gd\", \"start_line\": 140, \"end_line\": 185}}\n[/TOOL_CALL]",
+   "dependencies": [
+    "qa-bug-switchyard-30daff9a92fa"
+   ],
+   "metadata": {
+    "continuation_of": "qa-bug-switchyard-30daff9a92fa"
+   },
+   "created": "2026-11-17T08:03:17.837793"
+  },
+  {
+   "id": "qa-bug-switchyard-7c8790c55e12",
+   "project": "switchyard",
+   "type": "bug",
+   "status": "completed",
+   "priority": 80,
+   "description": "Defeat-screen keyboard retry is broken: GAME_DESIGN.md states that Space or Enter retries the current level after a defeat. Live QA reproduction reached status=\"defeat\", level=1, delivered=3, strikes=3 with the DefeatScreen visible, then injected a physical Space key (duration 0.1) and separately an Enter key (duration 0.1). Both injections returned {\"ok\": true}, but the next state remained status=\"defeat\", delivered=3, strikes=3 with level_time unchanged at 27.2499999999999; no retry was triggered. Expected: either key restarts level 1 and returns status=\"playing\" with delivered/strikes reset. Narrowest reproduction: play level 1 until three strikes, observe defeat, inject input key \"space\" (or \"enter\"), poll state -> still defeat. Reproduced twice with Space and Enter.",
+   "dependencies": [
+    "qa-switchyard-rerun-ce7d2f7706ba"
+   ],
+   "metadata": {},
+   "created": "2026-11-17T08:32:18.557752"
+  },
+  {
+   "id": "qa-switchyard-rerun-89b3e69a117d",
+   "project": "switchyard",
+   "type": "harness_qa",
+   "status": "completed",
+   "priority": 60,
+   "description": "QA re-run for switchyard after bug fixes (cycle 3/3)",
+   "dependencies": [
+    "qa-bug-switchyard-7c8790c55e12",
+    "bug-920597800-127888"
+   ],
+   "metadata": {},
+   "created": "2026-11-17T09:25:00.541441"
+  }
+ ]
+}
