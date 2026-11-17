@@ -743,3 +743,246 @@ class _DummyProc:
     returncode = 0
     stdout = b""
     stderr = b""
+
+
+class TestHarnessScreenshotHeadless:
+    """A headless harness game cannot render; the tool says so instead of blaming the game."""
+
+    class _Sock:
+        def __init__(self, reply):
+            self._reply = reply
+        def sendall(self, _data):
+            pass
+        def recv(self, _n):
+            reply, self._reply = self._reply, b""
+            return reply
+        def close(self):
+            pass
+
+    def test_headless_game_gets_a_note_not_a_bare_failure(self, monkeypatch):
+        monkeypatch.setattr(qa_tools, "_harness_headless", True)
+        monkeypatch.setattr(qa_tools, "_harness_connect",
+                            lambda port, deadline: self._Sock(b'{"error": "could not capture screenshot"}\n'))
+        result = qa_tools.harness_take_screenshot("unused.png")
+        assert result["ok"] is False
+        assert "no renderer" in result["note"] and "do not file a bug" in result["note"]
+
+    def test_timeout_on_a_headless_game_also_gets_the_note(self, monkeypatch):
+        def _hang(port, deadline):
+            raise TimeoutError("timed out")
+        monkeypatch.setattr(qa_tools, "_harness_headless", True)
+        monkeypatch.setattr(qa_tools, "_harness_connect", _hang)
+        assert "no renderer" in qa_tools.harness_take_screenshot("unused.png")["note"]
+
+    def test_rendering_game_failure_has_no_note(self, monkeypatch):
+        monkeypatch.setattr(qa_tools, "_harness_headless", False)
+        monkeypatch.setattr(qa_tools, "_harness_connect",
+                            lambda port, deadline: self._Sock(b'{"error": "could not capture screenshot"}\n'))
+        assert "note" not in qa_tools.harness_take_screenshot("unused.png")
+
+
+class TestHarnessLaunchRenders:
+    """The harness game starts with a renderer (pixels for screenshots); --headless is the fallback."""
+
+    @staticmethod
+    def _launch(monkeypatch, tmp_path, alive):
+        """Run harness_launch_game with Popen faked; ``alive`` says which launches stay up."""
+        (tmp_path / "project.godot").write_text("")
+        cmds = []
+        outputs = []
+        cls = TestHarnessLaunchRenders
+        cls.outputs = outputs
+        cls.log_path = str(tmp_path / "game.log")
+        monkeypatch.setattr(qa_tools, "_harness_log_path", lambda path, port: cls.log_path)
+
+        class _Proc:
+            pid = 4242
+            def __init__(self, cmd, **kw):
+                cmds.append(cmd)
+                outputs.append((kw["stdout"], kw["stderr"]))
+                self._alive = alive[len(cmds) - 1]
+                if not self._alive:
+                    kw["stdout"].write(b"no display")
+            def poll(self):
+                return None if self._alive else 1
+            def wait(self):
+                return 1
+
+        monkeypatch.setattr(qa_tools, "_harness_game_process", None)
+        monkeypatch.setattr(qa_tools, "_harness_headless", False)
+        monkeypatch.setattr(qa_tools, "_find_free_port_pair", lambda project_key=None: (21009, 21010))
+        monkeypatch.setattr(qa_tools, "resolve_godot_binary", lambda: "godot")
+        monkeypatch.setattr(qa_tools, "_register_godot_pid", lambda *a, **k: None)
+        monkeypatch.setattr(qa_tools.subprocess, "Popen", _Proc)
+        monkeypatch.setattr("time.sleep", lambda _s: None)
+        return qa_tools.harness_launch_game(str(tmp_path), extra_args=["--seed", "7"]), cmds
+
+    def test_game_is_launched_with_a_renderer_and_silent_audio(self, monkeypatch, tmp_path):
+        result, cmds = self._launch(monkeypatch, tmp_path, alive=[True])
+        assert result == {"ok": True, "pid": 4242, "log": self.log_path}
+        assert len(cmds) == 1 and "--headless" not in cmds[0]
+        cmd = cmds[0]
+        assert cmd[cmd.index("--audio-driver") + 1] == "Dummy"
+        # engine flags before "--", harness flags and extra args after it
+        user = cmd[cmd.index("--") + 1:]
+        assert user == ["--test-harness", "--state-port", "21009", "--harness-port", "21010", "--seed", "7"]
+        assert cmd.index("--audio-driver") < cmd.index("--")
+        assert qa_tools._harness_headless is False
+
+    def test_falls_back_to_headless_and_says_so(self, monkeypatch, tmp_path):
+        result, cmds = self._launch(monkeypatch, tmp_path, alive=[False, True])
+        assert result["ok"] is True and "no renderer" in result["note"]
+        assert "--headless" not in cmds[0] and "--headless" in cmds[1]
+        assert qa_tools._harness_headless is True
+
+    def test_game_that_never_starts_is_an_error(self, monkeypatch, tmp_path):
+        result, cmds = self._launch(monkeypatch, tmp_path, alive=[False, False])
+        assert result["ok"] is False and "no display" in result["error"]
+        assert len(cmds) == 2
+
+    def test_game_output_goes_to_a_file_not_an_unread_pipe(self, monkeypatch, tmp_path):
+        # An unread pipe fills at 64 KB and the game blocks on its next print.
+        self._launch(monkeypatch, tmp_path, alive=[True])
+        stdout, stderr = self.outputs[0]
+        assert stdout.name == self.log_path
+        assert stderr == qa_tools.subprocess.STDOUT
+        assert qa_tools.subprocess.PIPE not in (stdout, stderr)
+
+    def test_each_game_gets_its_own_log_file(self):
+        a = qa_tools._harness_log_path("/ws/.wt-game-aaaa", 11021)
+        b = qa_tools._harness_log_path("/ws/.wt-game-bbbb", 11023)
+        assert a != b and a.endswith("-11021.log")
+
+
+class _LineSock:
+    """A socket stand-in that hands back prepared reply bytes, then EOF."""
+
+    def __init__(self, reply: bytes):
+        self._reply = reply
+        self.sent = b""
+    def sendall(self, data):
+        self.sent += data
+    def settimeout(self, _t):
+        pass
+    def setsockopt(self, *_a):
+        pass
+    def recv(self, _n):
+        reply, self._reply = self._reply, b""
+        return reply
+    def close(self):
+        pass
+    def __enter__(self):
+        return self
+    def __exit__(self, *_a):
+        return False
+
+
+class TestHarnessCheckpointHonesty:
+    """While TestHarness holds the game paused at a checkpoint the tools say so (bead e37)."""
+
+    def test_poll_state_at_a_checkpoint_carries_a_note(self, monkeypatch):
+        state = b'{"in_checkpoint": true, "paused": true, "game_state": {"status": "defeat"}}\n'
+        monkeypatch.setattr("socket.create_connection", lambda *a, **k: _LineSock(state))
+        result = qa_tools.harness_poll_state()
+        assert result["game_state"] == {"status": "defeat"}
+        assert "harness_step" in result["note"] and "not a bug in the game" in result["note"]
+
+    def test_poll_state_of_a_running_game_has_no_note(self, monkeypatch):
+        state = b'{"in_checkpoint": false, "paused": false, "game_state": {}}\n'
+        monkeypatch.setattr("socket.create_connection", lambda *a, **k: _LineSock(state))
+        assert "note" not in qa_tools.harness_poll_state()
+
+    def test_a_game_paused_by_its_own_menu_is_not_called_a_checkpoint(self, monkeypatch):
+        state = b'{"in_checkpoint": false, "paused": true, "game_state": {}}\n'
+        monkeypatch.setattr("socket.create_connection", lambda *a, **k: _LineSock(state))
+        assert "note" not in qa_tools.harness_poll_state()
+
+    def test_inject_passes_the_games_checkpoint_note_through(self, monkeypatch):
+        reply = b'{"ok": true, "in_checkpoint": true, "note": "paused at a checkpoint"}\n'
+        monkeypatch.setattr("socket.create_connection", lambda *a, **k: _LineSock(reply))
+        result = qa_tools.harness_inject({"command": "input", "type": "key", "key": "space"})
+        assert result == {"ok": True, "in_checkpoint": True, "note": "paused at a checkpoint"}
+
+    def test_screenshot_at_a_checkpoint_reads_the_picture_after_the_state(self, monkeypatch, tmp_path):
+        png = b"\x89PNG fake"
+        import base64, json
+        reply = (json.dumps({"status": "defeat", "strikes": 3}) + "\n"
+                 + json.dumps({"status": "navigating", "image_base64": base64.b64encode(png).decode()}) + "\n").encode()
+        monkeypatch.setattr(qa_tools, "_harness_connect", lambda port, deadline: _LineSock(reply))
+        out = tmp_path / "shots" / "cp.png"
+        result = qa_tools.harness_take_screenshot(str(out))
+        assert result == {"ok": True, "path": str(out), "in_checkpoint": True}
+        assert out.read_bytes() == png
+
+    def test_screenshot_in_navigation_is_not_flagged_as_a_checkpoint(self, monkeypatch, tmp_path):
+        import base64, json
+        reply = (json.dumps({"status": "navigating", "image_base64": base64.b64encode(b"png").decode()}) + "\n").encode()
+        monkeypatch.setattr(qa_tools, "_harness_connect", lambda port, deadline: _LineSock(reply))
+        assert qa_tools.harness_take_screenshot(str(tmp_path / "nav.png")) == {"ok": True, "path": str(tmp_path / "nav.png")}
+
+    def test_old_harness_that_took_the_request_as_the_action_is_reported_plainly(self, monkeypatch, tmp_path):
+        # Old game-side harness: checkpoint state, then the connection closes.
+        monkeypatch.setattr(qa_tools, "_harness_headless", False)
+        monkeypatch.setattr(qa_tools, "_harness_connect",
+                            lambda port, deadline: _LineSock(b'{"status": "defeat", "strikes": 3}\n'))
+        result = qa_tools.harness_take_screenshot(str(tmp_path / "x.png"))
+        assert result["ok"] is False
+        assert "moved on from that checkpoint" in result["error"] and "not a bug in the game" in result["error"]
+        assert not (tmp_path / "x.png").exists()
+
+    def test_prompt_tells_qa_that_a_checkpoint_pauses_input(self):
+        text = (Path(qa_tools.__file__).parent.parent / "prompts" / "harness_qa.yaml").read_text()
+        assert "PAUSED until your next harness_step" in text
+        assert "never file" in text and "in_checkpoint" in text
+
+
+class TestHarnessConnectOwnPortOnly:
+    """The client only ever talks to its own game's harness port."""
+
+    def test_refused_port_is_retried_and_no_other_port_is_tried(self, monkeypatch):
+        tried = []
+
+        class _Refusing:
+            def __init__(self, *_a):
+                pass
+            def settimeout(self, _t):
+                pass
+            def connect(self, addr):
+                tried.append(addr[1])
+                raise ConnectionRefusedError()
+            def close(self):
+                pass
+
+        import socket, time
+        clock = [1000.0]
+        monkeypatch.setattr(socket, "socket", _Refusing)
+        monkeypatch.setattr(time, "time", lambda: clock[0])
+        monkeypatch.setattr(time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+        monkeypatch.setattr(qa_tools, "_harness_game_process", None)
+        assert qa_tools._harness_connect(11040, deadline=1003.0) is None
+        assert len(tried) > 5 and set(tried) == {11040}
+
+    def test_gives_up_at_once_when_the_game_has_exited(self, monkeypatch):
+        tried = []
+
+        class _Refusing:
+            def __init__(self, *_a):
+                pass
+            def settimeout(self, _t):
+                pass
+            def connect(self, addr):
+                tried.append(addr[1])
+                raise ConnectionRefusedError()
+            def close(self):
+                pass
+
+        class _Dead:
+            def poll(self):
+                return 1
+
+        import socket, time
+        monkeypatch.setattr(socket, "socket", _Refusing)
+        monkeypatch.setattr(time, "sleep", lambda s: None)
+        monkeypatch.setattr(qa_tools, "_harness_game_process", _Dead())
+        assert qa_tools._harness_connect(11040, deadline=time.time() + 30) is None
+        assert tried == [11040]

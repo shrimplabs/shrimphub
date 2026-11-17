@@ -36,6 +36,11 @@
 extends Node
 
 const DEFAULT_PORT := 11009
+const COMMAND_GRACE_MSEC := 1000
+const HEADLESS_SCREENSHOT_ERROR := "game is running --headless: Godot has no renderer there, so no screenshot can be taken. This is how the game was launched, not a bug in the game."
+
+## Sent with every input reply while TestHarness holds the game at a checkpoint.
+const CHECKPOINT_INPUT_NOTE := "The game is paused at a TestHarness checkpoint, waiting for harness_step. Paused game nodes do not receive key, action or mouse input, so this input was most likely dropped. Release the checkpoint with harness_step, then send the input again. This is the harness waiting, not a bug in the game."
 
 ## Maximum JSON payload size in bytes before truncation (1 MB default).
 ## Screenshots bypass this limit and are sent directly.
@@ -46,6 +51,8 @@ var _server: TCPServer = null
 var _peers: Array[StreamPeerTCP] = []
 ## Peers currently being handled by an async _dispatch coroutine (held alive until done)
 var _async_peers: Array[StreamPeerTCP] = []
+# peer -> msec tick when it was first seen connected with nothing to read yet
+var _waiting_since: Dictionary = {}
 
 ## Pending screenshot_b64 capture (resolved after frame_post_draw)
 
@@ -116,19 +123,33 @@ func _process(_delta: float) -> void:
 		peer.poll()
 		var status = peer.get_status()
 		if status == StreamPeerTCP.STATUS_CONNECTED:
-			# Give client up to ~1 frame to send a command; if nothing arrives, send state (compat)
 			var line = _read_line_or_null(peer)
 			if line == null:
-				# No data yet \u2014 send state immediately for backwards compat (old bare-connect clients)
-				_send_json(peer, _get_state())
-				peer.disconnect_from_host()
+				# Connected but the command has not arrived. On a busy machine the
+				# client's bytes can land frames after its connect, so wait
+				# COMMAND_GRACE_MSEC before treating it as an old bare-connect
+				# client that only wants the state. Answering at once dropped the
+				# command and sent state in its place (clicks lost under load).
+				var now := Time.get_ticks_msec()
+				if not _waiting_since.has(peer):
+					_waiting_since[peer] = now
+				if now - int(_waiting_since[peer]) < COMMAND_GRACE_MSEC:
+					still_active.append(peer)
+				else:
+					_waiting_since.erase(peer)
+					_send_json(peer, _get_state())
+					peer.disconnect_from_host()
 			elif line.is_empty():
+				_waiting_since.erase(peer)
 				peer.disconnect_from_host()
 			else:
+				_waiting_since.erase(peer)
 				_dispatch(peer, line)
 		elif status == StreamPeerTCP.STATUS_CONNECTING:
 			still_active.append(peer)
-		# STATUS_NONE / STATUS_ERROR \u2014 drop silently
+		else:
+			# STATUS_NONE / STATUS_ERROR \u2014 drop silently
+			_waiting_since.erase(peer)
 	_peers = still_active
 
 
@@ -170,6 +191,11 @@ func _dispatch(peer: StreamPeerTCP, raw: String) -> void:
 
 
 func _handle_screenshot_b64(peer: StreamPeerTCP) -> void:
+	if DisplayServer.get_name() == "headless":
+		# No renderer under --headless: there is no image to wait for.
+		_send_json(peer, {"error": HEADLESS_SCREENSHOT_ERROR})
+		peer.disconnect_from_host()
+		return
 	# Wait one frame so the viewport texture is populated, then grab it directly.
 	# Using process_frame instead of frame_post_draw -- the latter doesn't fire
 	# reliably on macOS when the window is in the background.
@@ -284,8 +310,10 @@ func _handle_input(peer: StreamPeerTCP, data: Dictionary) -> void:
 			var x2 = float(data.get("x2", 0))
 			var y2 = float(data.get("y2", 0))
 			var duration = float(data.get("duration", 0.3))
-			_send_ok(peer)
+			# Answer once the button is released: a state read right after an
+			# early ok saw the drag half done.
 			await _inject_drag(x1, y1, x2, y2, duration)
+			_send_ok(peer)
 		"scroll":
 			# Scroll wheel: {"command":"input","type":"scroll","x":N,"y":N,"delta":3}
 			# delta > 0 = scroll up/forward, delta < 0 = scroll down/back
@@ -423,8 +451,22 @@ func _handle_press_button(peer: StreamPeerTCP, data: Dictionary) -> void:
 		peer.disconnect_from_host()
 		return
 
+	# The signal is fired directly, so it also fires for a button a player
+	# could not press. Fire it anyway (tests rely on it) and say so.
+	var unreachable := ""
+	if button is CanvasItem and not button.is_visible_in_tree():
+		unreachable = "hidden"
+	elif button is BaseButton and button.disabled:
+		unreachable = "disabled"
 	button.emit_signal("pressed")
-	_send_ok(peer)
+	var reply: Dictionary = {"ok": true}
+	if _harness_in_checkpoint():
+		reply["in_checkpoint"] = true
+		reply["note"] = CHECKPOINT_PRESS_NOTE
+	if unreachable != "":
+		reply["button_" + unreachable] = true
+		reply["note"] = (PRESS_UNREACHABLE_NOTE % unreachable) + (" " + str(reply["note"]) if reply.has("note") else "")
+	_send_json(peer, reply)
 
 
 func _find_node_by_name(root: Node, path: String) -> Node:
@@ -517,10 +559,12 @@ func _inject_drag(x1: float, y1: float, x2: float, y2: float, duration: float) -
 	down_evt.button_mask = MOUSE_BUTTON_MASK_LEFT
 	down_evt.pressed = true
 	_push_input_event(viewport, down_evt)
-	# Interpolate mouse movement across duration
-	var steps: int = max(1, int(duration * 30.0))
-	for i in range(1, steps + 1):
-		var t = float(i) / float(steps)
+	# Interpolate mouse movement across duration: one move per frame until the
+	# time is up (a fixed step count finished early at high frame rates).
+	var started := Time.get_ticks_msec()
+	var t := 0.0
+	while t < 1.0:
+		t = 1.0 if duration <= 0.0 else minf(1.0, (Time.get_ticks_msec() - started) / (duration * 1000.0))
 		var mx = lerp(x1, x2, t)
 		var my = lerp(y1, y2, t)
 		_move_mouse(mx, my)
@@ -561,8 +605,15 @@ func _move_mouse(x: float, y: float) -> void:
 
 
 func _push_input_event(viewport: Viewport, event: InputEvent) -> void:
-	if viewport != null:
-		viewport.push_input(event, true)
+	# Deliver once, through Input, so handlers and Input.is_mouse_button_pressed()
+	# polling both see it. Input takes window coordinates and callers pass game
+	# coordinates; the two differ whenever the window is not the game's size
+	# (always under --headless, where the window is 64x64). Do NOT also call
+	# viewport.push_input(): raw-click handlers would then fire twice.
+	if viewport != null and event is InputEventMouse:
+		var window_pos: Vector2 = viewport.get_final_transform() * event.position
+		event.position = window_pos
+		event.global_position = window_pos
 	Input.parse_input_event(event)
 	Input.flush_buffered_events()
 
@@ -602,13 +653,39 @@ func _send_json(peer: StreamPeerTCP, data: Dictionary) -> void:
 	peer.put_data(bytes)
 
 
+## press_button fires the signal even while paused; only the game's reaction waits.
+const CHECKPOINT_PRESS_NOTE := "The button's pressed signal was fired, but the game is paused at a TestHarness checkpoint: nothing advances until harness_step releases it. Check the result after harness_step."
+const PRESS_UNREACHABLE_NOTE := "This button is %s, so a player could not have pressed it; its pressed signal was fired anyway. What happens next is not something a player can reach -- do not file it as a game bug."
+
+
 func _send_ok(peer: StreamPeerTCP) -> void:
-	_send_json(peer, {"ok": true})
+	var reply: Dictionary = {"ok": true}
+	if _harness_in_checkpoint():
+		# The event was sent, but a paused tree does not hand it to game nodes.
+		# Say so: a bare ok here reads as "the game ignored my key press".
+		reply["in_checkpoint"] = true
+		reply["note"] = CHECKPOINT_INPUT_NOTE
+	_send_json(peer, reply)
+
+
+## True while TestHarness.checkpoint() holds the tree paused waiting for
+## harness_step. The game's own pause (a pause menu) is not a checkpoint.
+func _harness_in_checkpoint() -> bool:
+	var harness = get_node_or_null("/root/TestHarness")
+	if harness == null:
+		return false
+	if harness.has_method("is_in_checkpoint"):
+		return harness.is_in_checkpoint()
+	return harness.get("_in_checkpoint") == true
 
 
 func _get_state() -> Dictionary:
 	var state: Dictionary = {
 		"timestamp": Time.get_unix_time_from_system(),
+		# paused: the scene tree is paused (game nodes get no input and do not
+		# advance). in_checkpoint: it is TestHarness holding it until harness_step.
+		"paused": get_tree().paused,
+		"in_checkpoint": _harness_in_checkpoint(),
 		"scene_tree": {},
 		"game_state": {},
 	}
@@ -678,7 +755,7 @@ func _handle_a11y_tree(peer: StreamPeerTCP) -> void:
 
 
 func _collect_a11y_nodes(node: Node, result: Array) -> void:
-	if node is Control and node.visible:
+	if node is Control and node.is_visible_in_tree():
 		result.append(_build_a11y_element(node))
 	for child in node.get_children():
 		_collect_a11y_nodes(child, result)
@@ -691,7 +768,7 @@ func _build_a11y_element(node: Control) -> Dictionary:
 		"label":  _a11y_label(node),
 		"path":   str(node.get_path()),
 		"bounds": [rect.position.x, rect.position.y, rect.size.x, rect.size.y],
-		"visible": node.visible,
+		"visible": node.is_visible_in_tree(),
 	}
 
 

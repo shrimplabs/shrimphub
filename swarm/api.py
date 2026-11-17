@@ -583,7 +583,7 @@ def create_app(
     except Exception:
         _rl_archived_set: set = set()
     _ghost_sweep_counter = [0]           # incremented each cycle; sweep runs every 20 cycles (~100s)
-    _orphan_godot_sweep_counter = [0]    # incremented each cycle; orphan Godot sweep runs every 60 cycles (~5 min)
+    _orphan_godot_sweep_counter = [0]    # incremented each cycle; orphan Godot sweep runs every 10 cycles (~1 min)
     _worktree_cleanup_counter = [0]      # incremented each cycle; worktree cleanup runs every 720 cycles (~1 hour)
     # Persist last run time across restarts via a small state file
     _audit_learnings_state_file = data_dir / "audit_learnings_last_run.txt"
@@ -635,8 +635,8 @@ def create_app(
         return pruned
 
     def _sweep_orphaned_godot_processes() -> None:
-        """Kill Godot processes listening on the StateServer port range (11009-11049)
-        that are not children of any active agent process.
+        """Kill Godot processes listening on the StateServer port range (11009-11209)
+        that no active agent owns (see ``platform.orphaned_game_pids``).
 
         These accumulate when agents crash before calling kill_game(), leaving
         Godot instances holding ports and preventing future agents from launching.
@@ -669,31 +669,36 @@ def create_app(
         if not godot_pids:
             return
 
-        # Collect PIDs of active agent processes
+        # A game belongs to a live agent when the agent is anywhere above it in
+        # the process tree (a bot started from run_command puts a shell and a
+        # python process in between) or when its command line names the agent's
+        # worktree (a backgrounded game is reparented to launchd).
         from swarm.agent_lifecycle import _active_handles, _handle_lock
+        from swarm.platform import godot_processes, orphaned_game_pids, process_parents
         active_agent_pids = set()
+        active_agent_paths = set()
         with _handle_lock:
             for data in _active_handles.values():
                 try:
                     active_agent_pids.add(data["process"].pid)
                 except Exception:
                     pass
+                if data.get("worktree_path"):
+                    active_agent_paths.add(str(data["worktree_path"]))
+        # Agents that outlived a controller restart are only in the DB.
+        try:
+            from swarm import db as _db
+            for row in _db.agent_get_active():
+                if row.get("pid"):
+                    active_agent_pids.add(int(row["pid"]))
+        except Exception:
+            pass
 
-        # Find children of active agents
-        active_children: set = set()
-        for agent_pid in active_agent_pids:
-            try:
-                children = _sp.run(
-                    ["pgrep", "-P", str(agent_pid)],
-                    capture_output=True, text=True, timeout=5,
-                )
-                for cpid_str in children.stdout.split():
-                    if cpid_str.strip().isdigit():
-                        active_children.add(int(cpid_str.strip()))
-            except Exception:
-                pass
-
-        orphans = godot_pids - active_children
+        commands = godot_processes()
+        orphans = orphaned_game_pids(
+            {pid: commands.get(pid, "") for pid in godot_pids},
+            active_agent_pids, active_agent_paths, process_parents(),
+        )
         for pid in orphans:
             try:
                 import os as _os
@@ -798,7 +803,7 @@ def create_app(
                         print(f"[Monitor] Ghost dep sweep error: {_sweep_err}")
 
                 # Orphaned Godot sweep: kill any Godot process on the StateServer
-                # port range (11009-11049) that is not a child of an active agent.
+                # port range (11009-11209) that no active agent owns.
                 # These pile up when agents crash before calling kill_game().
                 _orphan_godot_sweep_counter[0] += 1
                 if _orphan_godot_sweep_counter[0] >= 10:

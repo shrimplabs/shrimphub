@@ -136,6 +136,29 @@ _qa_window = {
 }
 
 _harness_game_process = None
+# True while the harness game is a --headless Godot (the fallback when it cannot
+# start with a window): it has no renderer, so harness_take_screenshot cannot
+# return pixels whatever the game does.
+_harness_headless = False
+CHECKPOINT_NOTE = (
+    "The game is paused at a TestHarness checkpoint: it will not advance or react to "
+    "harness_inject input until you call harness_step. An unchanged state here is the "
+    "harness waiting, not a bug in the game."
+)
+CHECKPOINT_SCREENSHOT_ERROR = (
+    "The game was waiting at a checkpoint and its TestHarness copy is an old one that "
+    "takes a screenshot request as the checkpoint action: no picture was taken and the "
+    "game has moved on from that checkpoint. Take screenshots between checkpoints with "
+    "this game. This is the harness, not a bug in the game."
+)
+HEADLESS_SCREENSHOT_NOTE = (
+    "This harness game could not be started with a window, so it runs with Godot's "
+    "--headless flag, which has no renderer: no screenshot can be taken from it. "
+    "That comes from the machine the harness runs on, not from the game: do not file "
+    "a bug for it and do not add capture code to the project. Check visuals from the "
+    "harness state and the scene tree, and say in your report that pixel evidence "
+    "was not available."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1775,13 +1798,28 @@ def requeue_self(bug_task_ids: list) -> dict:
 # Harness QA tools (harness_qa task type)
 # ---------------------------------------------------------------------------
 
+def _harness_log_path(resolved_path: str, state_port: int) -> str:
+    """Where a harness game's stdout/stderr go: one file per game, so games side by side do not share it."""
+    return f"/tmp/godot-harness-{os.path.basename(resolved_path)}-{state_port}.log"
+
+
 def harness_launch_game(project_path: str, extra_args: list = None) -> dict:
-    """Launch a Godot game in headless test-harness mode."""
-    global _harness_game_process, _state_port, _harness_port
+    """Launch a Godot game in test-harness mode.
+
+    The game runs with a renderer so harness_take_screenshot has pixels to
+    return; under --headless Godot has none.  Input goes through the game's own
+    TCP servers, never the window, so several of these run side by side and a
+    locked screen makes no difference.  Sound is sent to the Dummy driver, as
+    --headless did.  If the game cannot start with a window (no display), it is
+    started --headless instead and screenshots report why they are missing.
+    The game's output (script errors included) is in the returned "log" file.
+    """
+    global _harness_game_process, _state_port, _harness_port, _harness_headless
     import os
 
     if _harness_game_process is not None and _harness_game_process.poll() is None:
         return {"ok": False, "error": "A harness game is already running"}
+    _harness_headless = False
 
     # Validate this is actually a Godot project before launching
     resolved_path = str(Path(project_path).resolve())
@@ -1798,61 +1836,76 @@ def harness_launch_game(project_path: str, extra_args: list = None) -> dict:
     log(f"harness_launch_game: allocated ports state={_state_port} harness={_harness_port}")
 
     godot = resolve_godot_binary()
-    cmd = [godot, "--headless", "--path", resolved_path, "--",
-           "--test-harness",
-           "--state-port", str(_state_port),
-           "--harness-port", str(_harness_port)]
+    user_args = ["--", "--test-harness",
+                 "--state-port", str(_state_port),
+                 "--harness-port", str(_harness_port)]
     if extra_args:
-        cmd.extend(extra_args)
+        user_args.extend(extra_args)
+    launches = [
+        (False, [godot, "--audio-driver", "Dummy", "--path", resolved_path] + user_args),
+        (True, [godot, "--headless", "--path", resolved_path] + user_args),
+    ]
 
     try:
-        _harness_game_process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **popen_session_kwargs(),
-        )
         import time as _time
-        _time.sleep(2.0)
-        if _harness_game_process.poll() is not None:
-            out, err = _harness_game_process.communicate()
-            return {"ok": False, "error": f"Game exited immediately: {err.decode()[:300]}"}
+        err = ""
+        log_path = _harness_log_path(resolved_path, _state_port)
+        for headless, cmd in launches:
+            # Output goes to a file, not a pipe: nothing here reads a pipe, and a
+            # game that prints more than one holds (64 KB) stops at its next print.
+            with open(log_path, "wb") as game_out:
+                _harness_game_process = subprocess.Popen(
+                    cmd,
+                    stdout=game_out,
+                    stderr=subprocess.STDOUT,
+                    **popen_session_kwargs(),
+                )
+            _time.sleep(2.0)
+            if _harness_game_process.poll() is None:
+                break
+            _harness_game_process.wait()
+            err = Path(log_path).read_text(encoding="utf-8", errors="replace")[-300:]
+            if not headless:
+                log(f"Harness game did not start with a window, retrying --headless: {err[-200:]}")
+        else:
+            return {"ok": False, "error": f"Game exited immediately: {err}"}
         pid = _harness_game_process.pid
         _register_godot_pid(pid, resolved_path, _state_port)
-        log(f"Harness game launched (pid={pid})")
-        return {"ok": True, "pid": pid}
+        _harness_headless = headless
+        log(f"Harness game launched (pid={pid}, {'headless' if headless else 'rendering'})")
+        result = {"ok": True, "pid": pid, "log": log_path}
+        if headless:
+            result["note"] = HEADLESS_SCREENSHOT_NOTE
+        return result
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
 
-_HARNESS_FALLBACK_PORTS = [11011, 11012, 11013, 11014, 11015]
-
 def _harness_connect(port: int, deadline: float):
-    """Connect to a TestHarness port, retrying with fallback ports on TIME_WAIT.
+    """Connect to this game's TestHarness port, retrying until the deadline.
 
-    On macOS the kernel holds ports in TIME_WAIT for up to 60s after a
-    previous process exits.  The TestHarness server retries its primary port
-    up to 25 times (12.5s) then binds to a fallback port.  The Python client
-    must also try all fallback ports so it finds the server regardless of
-    which port it ended up binding to.
+    Only ever the port this game was launched with.  This used to fall back to
+    11011-11015 after a second of refusals, from the days when the game-side
+    harness could bind a spare port.  It no longer does, and those ports sit in
+    the range other agents' games are given, so a slow start sent this agent's
+    commands to somebody else's game.
     """
     import socket as _socket
     import time as _time
 
-    ports_to_try = [port] + [p for p in _HARNESS_FALLBACK_PORTS if p != port]
-    for attempt_port in ports_to_try:
-        for attempt in range(5):  # 5 short retries per port
-            if _time.time() >= deadline:
-                return None
-            try:
-                s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-                s.settimeout(min(2.0, max(0.5, deadline - _time.time())))
-                s.connect(("localhost", attempt_port))
-                return s
-            except (ConnectionRefusedError, OSError):
-                if s:
-                    s.close()
-                _time.sleep(0.2)
+    while _time.time() < deadline:
+        s = None
+        try:
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            s.settimeout(min(2.0, max(0.5, deadline - _time.time())))
+            s.connect(("localhost", port))
+            return s
+        except OSError:
+            if s:
+                s.close()
+            if _harness_game_process is not None and _harness_game_process.poll() is not None:
+                return None  # the game is gone; waiting out the deadline finds nothing
+            _time.sleep(0.2)
     return None
 
 
@@ -1866,7 +1919,7 @@ def harness_step(action: dict, timeout: int = 30) -> dict:
     s = _harness_connect(_harness_port, deadline)
 
     if s is None:
-        return {"error": f"harness_step: could not connect to TestHarness (primary={_harness_port}, fallbacks={_HARNESS_FALLBACK_PORTS}) within {timeout}s"}
+        return {"error": f"harness_step: could not connect to TestHarness on port {_harness_port} within {timeout}s"}
 
     try:
         # Send action first -- works for both phases:
@@ -1892,11 +1945,25 @@ def harness_step(action: dict, timeout: int = 30) -> dict:
         s.close()
 
 
-def harness_take_screenshot(filename: str) -> dict:
-    """Capture a screenshot via TestHarness during the navigation phase.
+def _recv_line(s, buf: bytearray) -> str:
+    """Next newline-terminated line from the socket ("" once the peer has closed)."""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    line, _, rest = bytes(buf).partition(b"\n")
+    buf[:] = rest
+    return line.decode().strip()
 
-    Sends {"type": "screenshot"} over port 11010 and saves the returned PNG.
-    This uses the navigation-phase protocol (client sends first, harness responds).
+
+def harness_take_screenshot(filename: str) -> dict:
+    """Capture a screenshot via TestHarness and save the returned PNG.
+
+    Sends {"type": "screenshot"} to the harness port.  In the navigation phase
+    the harness answers with the picture.  At a checkpoint it sends the
+    checkpoint state first, then the picture, and the game stays at the
+    checkpoint ("in_checkpoint": True in the result).
     Returns {"ok": True, "path": filename} or {"ok": False, "error": "..."}.
     """
     import socket
@@ -1910,18 +1977,23 @@ def harness_take_screenshot(filename: str) -> dict:
         deadline = _time.time() + 10.0
         s = _harness_connect(_harness_port, deadline)
         if s is None:
-            return {"ok": False, "error": f"harness_take_screenshot: could not connect to TestHarness (primary={_harness_port}, fallbacks={_HARNESS_FALLBACK_PORTS}) within 10s"}
-        # Nav-phase protocol: we send first, harness reads then responds
+            return {"ok": False, "error": f"harness_take_screenshot: could not connect to TestHarness on port {_harness_port} within 10s"}
+        # We send first; the harness reads the request, then responds.  At a
+        # checkpoint the harness sends the checkpoint state first and the
+        # picture as a second line, so read on when the first line has none.
         s.sendall((_json.dumps({"type": "screenshot"}) + "\n").encode())
-        data = b""
-        while True:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-            if b"\n" in data:
-                break
-        resp = _json.loads(data.decode().strip())
+        s.settimeout(max(0.5, deadline - _time.time()))
+        buf = bytearray()
+        resp = _json.loads(_recv_line(s, buf))
+        at_checkpoint = False
+        if "image_base64" not in resp:
+            second = _recv_line(s, buf)
+            if second:
+                resp, at_checkpoint = _json.loads(second), True
+            elif "error" not in resp and resp.get("status") != "navigating":
+                # A checkpoint state and nothing after it: an old harness copy
+                # took the request as the checkpoint's action.
+                return {"ok": False, "error": CHECKPOINT_SCREENSHOT_ERROR}
         if "image_base64" in resp:
             img_bytes = _b64.b64decode(resp["image_base64"])
             dirpart = os.path.dirname(filename)
@@ -1929,13 +2001,23 @@ def harness_take_screenshot(filename: str) -> dict:
                 os.makedirs(dirpart, exist_ok=True)
             with open(filename, "wb") as f:
                 f.write(img_bytes)
-            return {"ok": True, "path": filename}
-        return {"ok": False, "error": resp.get("error", "no image in response")}
+            result = {"ok": True, "path": filename}
+            if at_checkpoint:
+                result["in_checkpoint"] = True
+            return result
+        return _no_harness_screenshot(resp.get("error", "no image in response"))
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return _no_harness_screenshot(str(e))
     finally:
         if s:
             s.close()
+
+
+def _no_harness_screenshot(error: str) -> dict:
+    result = {"ok": False, "error": error}
+    if _harness_headless:
+        result["note"] = HEADLESS_SCREENSHOT_NOTE
+    return result
 
 
 def harness_get_state() -> dict:
@@ -1972,6 +2054,9 @@ def harness_poll_state(timeout: int = 5) -> dict:
     Works on any Godot game with the StateServer autoload registered -- no
     TestHarness.checkpoint() calls needed in the game code.  Returns the full
     state dict (scene_tree + game_state) on success, or {"error": ...}.
+    While the game waits at a TestHarness checkpoint the state says so
+    ("in_checkpoint": true) and carries a note: it stays as it is until
+    harness_step.
     """
     import socket
     import json as _json
@@ -1988,7 +2073,10 @@ def harness_poll_state(timeout: int = 5) -> dict:
                 data += chunk
                 if b"\n" in data:
                     break
-            return _json.loads(data.decode().strip())
+            state = _json.loads(data.decode().strip())
+            if isinstance(state, dict) and state.get("in_checkpoint"):
+                state["note"] = CHECKPOINT_NOTE
+            return state
     except Exception as e:
         return {"error": str(e)}
 
@@ -2001,7 +2089,9 @@ def harness_inject(command: dict, timeout: int = 5) -> dict:
       {"command": "input", "type": "click", "x": 400, "y": 300}
       {"command": "input", "type": "action", "action": "ui_accept"}
       {"command": "press_button", "id": "PlayButton"}
-    Returns the StateServer response dict, or {"error": ...}.
+    Returns the StateServer response dict, or {"error": ...}.  If the game is
+    waiting at a TestHarness checkpoint the reply has "in_checkpoint": true and
+    a note: paused game nodes do not get the input until harness_step.
     """
     import socket
     import json as _json

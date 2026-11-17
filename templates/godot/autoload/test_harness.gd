@@ -38,6 +38,10 @@
 extends Node
 
 const DEFAULT_PORT := 11010
+## How long a navigation-phase connection may take to send its command. On a
+## busy machine the bytes can land well after the connect; counting frames (the
+## old limit was 10) gave up within milliseconds and answered "wait" instead.
+const COMMAND_GRACE_MSEC := 1000
 
 var ENABLED: bool = false
 var _port: int = DEFAULT_PORT
@@ -77,6 +81,12 @@ func is_enabled() -> bool:
 	return ENABLED
 
 
+## True while checkpoint() holds the game paused waiting for the controller.
+## StateServer reports it so input sent meanwhile is not mistaken for a game bug.
+func is_in_checkpoint() -> bool:
+	return _in_checkpoint
+
+
 func _process(_delta: float) -> void:
 	# Navigation phase: handle connections that arrive outside of checkpoint()
 	if not ENABLED or _server == null or _in_checkpoint:
@@ -87,30 +97,40 @@ func _process(_delta: float) -> void:
 	var peer: StreamPeerTCP = _server.take_connection()
 	peer.set_no_delay(true)
 
-	# Read the command (give it a few frames to arrive)
+	var cmd: Dictionary = await _read_command(peer, COMMAND_GRACE_MSEC)
+
+	_handle_nav_command(peer, cmd)
+	peer.disconnect_from_host()
+
+
+## Reads one newline-terminated JSON object from the peer, buffering split
+## packets. Waits up to wait_msec for it; a negative value waits for as long as
+## the peer stays connected. Returns {} when nothing usable arrived.
+func _read_command(peer: StreamPeerTCP, wait_msec: int) -> Dictionary:
 	var buf := PackedByteArray()
-	var frames := 0
-	while frames < 10:
+	var started := Time.get_ticks_msec()
+	while true:
 		peer.poll()
 		var available := peer.get_available_bytes()
 		if available > 0:
 			var result = peer.get_data(available)
-			if result[0] == OK:
-				buf.append_array(result[1])
-			break
+			if result[0] != OK:
+				break
+			buf.append_array(result[1])
+			if buf.has(10):  # newline: the command is complete
+				break
 		elif peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
 			break
-		await get_tree().process_frame
-		frames += 1
-
-	var cmd: Dictionary = {}
-	if buf.size() > 0:
-		var parsed = JSON.parse_string(buf.get_string_from_utf8().strip_edges())
-		if parsed is Dictionary:
-			cmd = parsed
-
-	_handle_nav_command(peer, cmd)
-	peer.disconnect_from_host()
+		elif wait_msec >= 0 and Time.get_ticks_msec() - started >= wait_msec:
+			break
+		else:
+			await get_tree().process_frame
+	if buf.size() == 0:
+		return {}
+	var parsed = JSON.parse_string(buf.get_string_from_utf8().strip_edges())
+	if parsed is Dictionary:
+		return parsed
+	return {}
 
 
 func _handle_nav_command(peer: StreamPeerTCP, cmd: Dictionary) -> void:
@@ -150,16 +170,21 @@ func _handle_nav_command(peer: StreamPeerTCP, cmd: Dictionary) -> void:
 			_respond(peer, {"status": "navigating", "action": "input_action", "action_name": action, "scene": scene_name})
 
 		"screenshot":
-			var img = get_viewport().get_texture().get_image()
-			if img == null:
-				_respond(peer, {"error": "could not capture screenshot"})
-				return
-			var png_bytes = img.save_png_to_buffer()
-			var b64 = Marshalls.raw_to_base64(png_bytes)
-			_respond(peer, {"status": "navigating", "image_base64": b64})
+			_respond(peer, _screenshot_reply())
 
 		_:  # "wait" or unknown — just return current scene
 			_respond(peer, {"status": "navigating", "scene": scene_name})
+
+
+func _screenshot_reply() -> Dictionary:
+	if DisplayServer.get_name() == "headless":
+		# No renderer under --headless: say why instead of a bare failure.
+		return {"error": "game is running --headless: Godot has no renderer there, so no screenshot can be taken. This is how the game was launched, not a bug in the game."}
+	var img = get_viewport().get_texture().get_image()
+	if img == null:
+		return {"error": "could not capture screenshot"}
+	var png_bytes = img.save_png_to_buffer()
+	return {"status": "navigating", "image_base64": Marshalls.raw_to_base64(png_bytes)}
 
 
 func _respond(peer: StreamPeerTCP, data: Dictionary) -> void:
@@ -192,40 +217,32 @@ func checkpoint(state: Dictionary) -> Dictionary:
 		return {}
 
 	_in_checkpoint = true
+	var was_paused := get_tree().paused
 	get_tree().paused = true
 
-	# Wait for controller to connect
-	while not _server.is_connection_available():
-		await get_tree().process_frame
-
-	var peer: StreamPeerTCP = _server.take_connection()
-	peer.set_no_delay(true)
-
-	# Send state
-	peer.put_data((JSON.stringify(state) + "\n").to_utf8_buffer())
-
-	# Read action response
 	var action := {}
-	var buf := PackedByteArray()
 	while true:
-		peer.poll()
-		var available := peer.get_available_bytes()
-		if available > 0:
-			var result = peer.get_data(available)
-			if result[0] == OK:
-				buf.append_array(result[1])
-				var text := buf.get_string_from_utf8()
-				if "\n" in text:
-					var parsed = JSON.parse_string(text.strip_edges())
-					if parsed is Dictionary:
-						action = parsed
-					break
-		elif peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
-			break
-		else:
+		# Wait for controller to connect
+		while not _server.is_connection_available():
 			await get_tree().process_frame
 
-	peer.disconnect_from_host()
-	get_tree().paused = false
+		var peer: StreamPeerTCP = _server.take_connection()
+		peer.set_no_delay(true)
+
+		# Send state, then read the action response
+		peer.put_data((JSON.stringify(state) + "\n").to_utf8_buffer())
+		action = await _read_command(peer, -1)
+		if str(action.get("type", "")) == "screenshot":
+			# A screenshot is a look, not a move: send the picture as a second
+			# line and keep the game where it is. Taking it as the action
+			# released the checkpoint and the caller got the state, not pixels.
+			_respond(peer, _screenshot_reply())
+			peer.disconnect_from_host()
+			continue
+		peer.disconnect_from_host()
+		break
+
+	# Leave the tree as the game had it (it may have been paused by its own menu)
+	get_tree().paused = was_paused
 	_in_checkpoint = false
 	return action

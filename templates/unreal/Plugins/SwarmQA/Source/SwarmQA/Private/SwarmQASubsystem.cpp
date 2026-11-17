@@ -59,11 +59,31 @@ namespace SwarmQA
 {
 	constexpr int32 DefaultStatePort = 11009;
 	constexpr int32 DefaultHarnessPort = 11010;
-	constexpr double BareConnectStateAfter = 0.25; // old clients connect and read without sending
-	constexpr double NavCommandWait = 0.5;
+	// Old clients connect and read without sending. A client that does send gets
+	// this long for its command to arrive (a loaded machine or an ssh tunnel can
+	// take more than a frame or two); answering sooner drops the command.
+	constexpr double BareConnectStateAfter = 1.0;
+	constexpr double NavCommandWait = 1.0;
 	constexpr double ConnTimeout = 10.0;
 	constexpr int32 MaxActors = 300;
 	constexpr int32 MaxWidgets = 400;
+
+	// Sent with input replies while the TestHarness holds the game at a checkpoint.
+	const TCHAR* const CheckpointInputNote = TEXT("The game is paused at a TestHarness checkpoint, waiting for harness_step. A paused game does not run key, action or axis input (only bindings marked to run when paused, and UI buttons), so this input was most likely dropped. Release the checkpoint with harness_step, then send the input again. This is the harness waiting, not a bug in the game.");
+	const TCHAR* const CheckpointPressNote = TEXT("The button's click handler was fired, but the game is paused at a TestHarness checkpoint: nothing advances until harness_step releases it. Check the result after harness_step.");
+
+	/** Marks an ok reply as sent while the game sits at a checkpoint. */
+	void NoteCheckpoint(const TSharedRef<FJsonObject>& Reply, const TCHAR* Note)
+	{
+		if (!Reply->HasField(TEXT("ok")))
+		{
+			return;
+		}
+		FString Existing;
+		Reply->TryGetStringField(TEXT("note"), Existing);
+		Reply->SetBoolField(TEXT("in_checkpoint"), true);
+		Reply->SetStringField(TEXT("note"), Existing.IsEmpty() ? FString(Note) : Existing + TEXT(" ") + Note);
+	}
 
 	int32 PortFromCommandLine(const TCHAR* Switch, const TCHAR* Alt, const TCHAR* Env, int32 Default)
 	{
@@ -203,14 +223,21 @@ TStatId USwarmQASubsystem::GetStatId() const
 void USwarmQASubsystem::Tick(float DeltaTime)
 {
 	const double Now = FPlatformTime::Seconds();
+	// Calls that came due in the same frame (a hitch) run in the order they were
+	// timed for: a drag's moves before its release, never the release first.
+	TArray<FTimedCall> Due;
 	for (int32 i = Timers.Num() - 1; i >= 0; --i)
 	{
 		if (Now >= Timers[i].At)
 		{
-			TFunction<void()> Fn = MoveTemp(Timers[i].Fn);
+			Due.Add(MoveTemp(Timers[i]));
 			Timers.RemoveAtSwap(i);
-			Fn();
 		}
+	}
+	Due.StableSort([](const FTimedCall& A, const FTimedCall& B) { return A.At < B.At; });
+	for (FTimedCall& Call : Due)
+	{
+		Call.Fn();
 	}
 	TickMacro(Now);
 	TickStateServer(Now);
@@ -369,7 +396,15 @@ void USwarmQASubsystem::TickStateServer(double Now)
 		FConn& Conn = StateConns[i];
 		FString Line;
 		bool bDone = false;
-		if (ReadLine(Conn, Line))
+		if (Conn.ReplyAt > 0.0)
+		{
+			if (Now >= Conn.ReplyAt)
+			{
+				SendLine(Conn.Socket, Conn.PendingReply);
+				bDone = true;
+			}
+		}
+		else if (ReadLine(Conn, Line))
 		{
 			TSharedPtr<FJsonObject> Cmd = Line.StartsWith(TEXT("{")) ? ParseJson(Line) : nullptr;
 			if (!Cmd.IsValid())
@@ -377,8 +412,8 @@ void USwarmQASubsystem::TickStateServer(double Now)
 				Cmd = MakeShared<FJsonObject>();
 				Cmd->SetStringField(TEXT("command"), Line);
 			}
-			Dispatch(Conn.Socket, Cmd.ToSharedRef());
-			bDone = true;
+			Dispatch(Conn, Cmd.ToSharedRef());
+			bDone = Conn.ReplyAt <= 0.0;
 		}
 		else if (Conn.Buffer.Num() == 0 && Now - Conn.AcceptedAt > SwarmQA::BareConnectStateAfter)
 		{
@@ -397,7 +432,7 @@ void USwarmQASubsystem::TickStateServer(double Now)
 	}
 }
 
-void USwarmQASubsystem::Dispatch(FSocket* Socket, const TSharedRef<FJsonObject>& Cmd)
+void USwarmQASubsystem::Dispatch(FConn& Conn, const TSharedRef<FJsonObject>& Cmd)
 {
 	const FString Command = SwarmQA::Str(Cmd, TEXT("command"), TEXT("state"));
 	const double Now = FPlatformTime::Seconds();
@@ -418,10 +453,20 @@ void USwarmQASubsystem::Dispatch(FSocket* Socket, const TSharedRef<FJsonObject>&
 	else if (Command == TEXT("input"))
 	{
 		Reply = HandleInput(Cmd);
+		if (CheckpointCallback)
+		{
+			// The event was sent, but a paused game does not hand it to gameplay
+			// code. A bare ok here reads as "the game ignored my key press".
+			SwarmQA::NoteCheckpoint(Reply, SwarmQA::CheckpointInputNote);
+		}
 	}
 	else if (Command == TEXT("press_button"))
 	{
 		Reply = PressButton(SwarmQA::Str(Cmd, TEXT("id")));
+		if (CheckpointCallback)
+		{
+			SwarmQA::NoteCheckpoint(Reply, SwarmQA::CheckpointPressNote);
+		}
 	}
 	else if (Command == TEXT("navigation"))
 	{
@@ -433,6 +478,10 @@ void USwarmQASubsystem::Dispatch(FSocket* Socket, const TSharedRef<FJsonObject>&
 		if (Cmd->TryGetArrayField(TEXT("actions"), Actions))
 		{
 			QueueMacro(*Actions);
+		}
+		if (CheckpointCallback)
+		{
+			SwarmQA::NoteCheckpoint(Reply, SwarmQA::CheckpointInputNote);
 		}
 	}
 	else if (Command == TEXT("set_time_scale"))
@@ -456,7 +505,15 @@ void USwarmQASubsystem::Dispatch(FSocket* Socket, const TSharedRef<FJsonObject>&
 	{
 		Reply = Error(FString::Printf(TEXT("unknown command: %s"), *Command));
 	}
-	SendLine(Socket, ToJson(Reply));
+	if (Command == TEXT("input") && SwarmQA::Str(Cmd, TEXT("type")) == TEXT("drag") && Reply->HasField(TEXT("ok")))
+	{
+		// A drag plays out over its duration. Answer once the button is released,
+		// so a state read straight after the reply sees the finished drag.
+		Conn.PendingReply = ToJson(Reply);
+		Conn.ReplyAt = Now + FMath::Max(SwarmQA::Num(Cmd, TEXT("duration"), 0.3), 0.02) + 0.03;
+		return;
+	}
+	SendLine(Conn.Socket, ToJson(Reply));
 }
 
 AActor* USwarmQASubsystem::FindActorByName(const FString& Name) const
@@ -744,6 +801,10 @@ TSharedRef<FJsonObject> USwarmQASubsystem::BuildState()
 	State->SetStringField(TEXT("level"), LevelName());
 
 	UWorld* World = GameWorld();
+	// paused: the game is paused (gameplay input does not run and nothing advances).
+	// in_checkpoint: it is the TestHarness holding it there until harness_step.
+	State->SetBoolField(TEXT("paused"), World && UGameplayStatics::IsGamePaused(World));
+	State->SetBoolField(TEXT("in_checkpoint"), !!CheckpointCallback);
 	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("name"), TEXT("root"));
 	Root->SetStringField(TEXT("type"), TEXT("World"));
@@ -1433,8 +1494,28 @@ TSharedRef<FJsonObject> USwarmQASubsystem::PressButton(const FString& Id)
 	{
 		return Error(TEXT("button not found: ") + Id);
 	}
+	// The handler is fired directly, so it also fires for a button a player
+	// could not press. Fire it anyway (tests rely on it) and say so.
+	const TCHAR* Unreachable = nullptr;
+	for (const UWidget* W = Match; W && !Unreachable; W = W->GetParent())
+	{
+		if (!W->IsVisible())
+		{
+			Unreachable = TEXT("hidden");
+		}
+	}
+	if (!Unreachable && !Match->GetIsEnabled())
+	{
+		Unreachable = TEXT("disabled");
+	}
 	Match->OnClicked.Broadcast();
-	return Ok();
+	TSharedRef<FJsonObject> Reply = Ok();
+	if (Unreachable)
+	{
+		Reply->SetBoolField(FString(TEXT("button_")) + Unreachable, true);
+		Reply->SetStringField(TEXT("note"), FString::Printf(TEXT("This button is %s, so a player could not have pressed it; its click handler was fired anyway. What happens next is not something a player can reach -- do not file it as a game bug."), Unreachable));
+	}
+	return Reply;
 }
 
 // ---------------------------------------------------------------------------
@@ -1552,6 +1633,16 @@ void USwarmQASubsystem::TickHarness(double Now)
 			}
 		}
 		TSharedPtr<FJsonObject> Action = ParseJson(Line);
+		if (Action.IsValid() && SwarmQA::Str(Action.ToSharedRef(), TEXT("type")) == TEXT("screenshot"))
+		{
+			// A picture request is not the checkpoint's action: answer it as a
+			// second line and keep waiting, so the game stays at the checkpoint.
+			SendLine(CheckpointConn.Socket, ToJson(HandleNav(Action.ToSharedRef())));
+			CloseSocket(CheckpointConn.Socket);
+			CheckpointConn = FConn();
+			bCheckpointSent = false;
+			return;
+		}
 		CloseSocket(CheckpointConn.Socket);
 		CheckpointConn = FConn();
 		CheckpointState.Reset();

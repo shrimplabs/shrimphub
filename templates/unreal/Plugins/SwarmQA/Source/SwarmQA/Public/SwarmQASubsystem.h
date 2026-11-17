@@ -62,6 +62,9 @@ private:
 		FSocket* Socket = nullptr;
 		TArray<uint8> Buffer;
 		double AcceptedAt = 0.0;
+		// A reply held back until the command has played out (drag).
+		double ReplyAt = 0.0;
+		FString PendingReply;
 	};
 
 	struct FTimedCall
@@ -83,7 +86,7 @@ private:
 
 	// StateServer
 	void TickStateServer(double Now);
-	void Dispatch(FSocket* Socket, const TSharedRef<FJsonObject>& Cmd);
+	void Dispatch(FConn& Conn, const TSharedRef<FJsonObject>& Cmd);
 	TSharedRef<FJsonObject> BuildState();
 	TSharedRef<FJsonObject> BuildA11yTree();
 	TSharedRef<FJsonObject> Screenshot();

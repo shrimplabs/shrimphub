@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import Optional
@@ -213,7 +214,8 @@ def spawn_balance_check(db, data_dir: Path, project: str, bot_task_id: str, root
         if meta.get("balance_check_root") == root and t.get("status") in ("pending", "in_progress"):
             return t["id"]
 
-    check_id = f"balance-check-{int(time.time() * 1000) % 10**10}"
+    # The suffix keeps two checks created in the same millisecond apart.
+    check_id = f"balance-check-{int(time.time() * 1000) % 10**10}-{secrets.token_hex(2)}"
     db.task_upsert({
         "id": check_id,
         "project": project,

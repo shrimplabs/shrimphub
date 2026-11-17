@@ -225,6 +225,51 @@ def godot_binary_available(command: str | None = None) -> bool:
     return shutil.which(candidate) is not None
 
 
+def process_parents() -> dict[int, int]:
+    """Return {pid: parent pid} for every process (POSIX, via ps); {} on error."""
+    if is_windows():
+        return {}
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True,
+                             text=True, timeout=10).stdout
+    except Exception:
+        return {}
+    parents: dict[int, int] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            parents[int(parts[0])] = int(parts[1])
+    return parents
+
+
+def orphaned_game_pids(games: dict[int, str], agent_pids, agent_paths,
+                       parents: dict[int, int]) -> set[int]:
+    """Return the pids in ``games`` ({pid: command line}) that no live agent owns.
+
+    A game is owned when a live agent is one of its ancestors at any depth, or
+    when its command line names a live agent's worktree.  With no process
+    table (``parents`` empty) ownership cannot be told, so nothing is an orphan.
+    """
+    if not parents:
+        return set()
+    agent_pids = set(agent_pids)
+    paths = [str(p).rstrip("/") for p in agent_paths if p]
+    orphans = set()
+    for pid, command in games.items():
+        owned, seen, cur = False, set(), pid
+        while cur in parents and cur not in seen:
+            seen.add(cur)
+            cur = parents[cur]
+            if cur in agent_pids:
+                owned = True
+                break
+        if not owned and any(path in (command or "") for path in paths):
+            owned = True
+        if not owned:
+            orphans.add(pid)
+    return orphans
+
+
 def godot_processes() -> dict[int, str]:
     """Return {pid: full command line} for running Godot processes.
 

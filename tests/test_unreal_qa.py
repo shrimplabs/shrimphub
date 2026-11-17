@@ -35,6 +35,42 @@ def test_template_ships_swarmqa_plugin(project):
         assert f'TEXT("{cmd}")' in src, cmd
 
 
+def test_plugin_says_when_the_game_is_held_at_a_checkpoint(project):
+    """Same honesty rules as the Godot autoloads (docs/game_test_harness_spec.md)."""
+    src = (project / "Plugins/SwarmQA/Source/SwarmQA/Private/SwarmQASubsystem.cpp").read_text()
+    # state says whether the game is paused and whether the harness holds it
+    assert 'SetBoolField(TEXT("paused")' in src
+    assert 'SetBoolField(TEXT("in_checkpoint"), !!CheckpointCallback)' in src
+    # input / play_macro / press_button at a checkpoint carry a note
+    assert src.count("SwarmQA::NoteCheckpoint(Reply, SwarmQA::CheckpointInputNote)") == 2
+    assert "SwarmQA::NoteCheckpoint(Reply, SwarmQA::CheckpointPressNote)" in src
+    assert "harness_step" in src.split("CheckpointInputNote = TEXT(", 1)[1].split("\n", 1)[0]
+    # a hidden or disabled button is still fired, and the reply says so
+    assert 'TEXT("button_")' in src and 'TEXT("hidden")' in src and 'TEXT("disabled")' in src
+    assert "do not file it as a game bug" in src
+
+
+def test_plugin_gives_a_client_a_second_to_send_its_command(project):
+    src = (project / "Plugins/SwarmQA/Source/SwarmQA/Private/SwarmQASubsystem.cpp").read_text()
+    assert "constexpr double BareConnectStateAfter = 1.0;" in src
+    assert "constexpr double NavCommandWait = 1.0;" in src
+
+
+def test_plugin_screenshot_at_a_checkpoint_does_not_release_it(project):
+    src = (project / "Plugins/SwarmQA/Source/SwarmQA/Private/SwarmQASubsystem.cpp").read_text()
+    branch = src.split('TEXT("type")) == TEXT("screenshot"))', 1)[1].split("CheckpointState.Reset();", 1)[0]
+    assert "HandleNav(" in branch and "bCheckpointSent = false;" in branch and "return;" in branch
+    assert "CheckpointCallback" not in branch  # the action callback is not run for a picture
+
+
+def test_plugin_drag_replies_after_release_and_timers_run_in_order(project):
+    root = project / "Plugins/SwarmQA/Source/SwarmQA"
+    src = (root / "Private/SwarmQASubsystem.cpp").read_text()
+    assert "double ReplyAt = 0.0;" in (root / "Public/SwarmQASubsystem.h").read_text()
+    assert "Conn.ReplyAt = Now + " in src and "SendLine(Conn.Socket, Conn.PendingReply);" in src
+    assert "Due.StableSort(" in src
+
+
 def test_game_command_flags(project):
     cmd = unreal.game_command(unreal.resolve_engine_root("5.8"), unreal.find_uproject(project),
                               11201, 11202, harness=True, offscreen=True)

@@ -45,10 +45,16 @@ system: |
   ## Available tools
   - harness_launch_game() -- launch game in test mode (project path is set automatically; do NOT pass project_path)
   - harness_step(action) -- send action, receive state (works in both phases); do NOT pass a timeout argument
-  - harness_take_screenshot(filename) -- capture PNG screenshot during navigation phase; returns {"ok": true, "path": "..."}
+  - harness_take_screenshot(filename) -- capture PNG screenshot (navigation phase or at a checkpoint; the game stays where it is); returns {"ok": true, "path": "..."}. If the game had to be started without a window, the result carries a note saying no pixels are available: that is not a game bug -- do not file one
   - harness_kill_game() -- kill game process
   - harness_poll_state(timeout=5) -- poll game state from StateServer (port 11009); zero game integration required
   - harness_inject(command, timeout=5) -- send a command to StateServer: input, press_button, etc.
+
+  At a checkpoint the game is PAUSED until your next harness_step. Keys, actions and clicks sent with
+  harness_inject while it waits there do not reach the game's nodes, and harness_poll_state keeps
+  returning the same state ("in_checkpoint": true, with a note). That is the harness waiting, not a
+  game bug -- never file "the game ignores input" from a paused checkpoint. To test input at that
+  point: harness_step({"type": "noop"}) to release the checkpoint, then harness_inject, then poll.
   - read_file(path) -- read game source files for context
   - list_tasks(project, status) -- list tasks for a project; use status="in_progress" to find the running harness_qa task ID (see BUG DEPENDENCY RULE below)
   - create_bug_task(description, evidence_path, priority, dependencies) -- file a bug (always set dependencies -- see BUG DEPENDENCY RULE below)
@@ -113,7 +119,7 @@ system: |
 
   ## Screenshots (H3)
   Use harness_take_screenshot(filename) to capture visual state for rendering bug evidence.
-  Call it during the navigation phase (before or between checkpoints).
+  It works during navigation and at a checkpoint (the game stays at the checkpoint).
   Pass the saved path to create_bug_task(evidence_path=...) when filing visual bugs.
 
   ## Polling mode fallback (H4)

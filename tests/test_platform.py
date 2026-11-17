@@ -241,3 +241,40 @@ def test_process_age_reads_every_ps_etime_shape(monkeypatch):
         assert platform_mod.process_age_seconds(1) == seconds
     monkeypatch.setattr(platform_mod.subprocess, "run", lambda cmd, **kw: type("R", (), {"stdout": ""})())
     assert platform_mod.process_age_seconds(1) is None
+
+
+# -- orphaned game sweep: who owns a running game ---------------------------
+
+def test_game_started_by_a_bot_script_belongs_to_its_agent():
+    # agent 100 -> shell 110 -> python bot 120 -> godot 130
+    parents = {100: 1, 110: 100, 120: 110, 130: 120}
+    assert platform_mod.orphaned_game_pids({130: "godot --path /w/.wt-a"}, {100}, set(), parents) == set()
+
+
+def test_game_whose_agent_is_gone_is_an_orphan():
+    parents = {130: 1, 200: 1}
+    assert platform_mod.orphaned_game_pids({130: "godot --path /w/.wt-a"}, {200}, set(), parents) == {130}
+
+
+def test_backgrounded_game_in_a_live_agents_worktree_is_kept():
+    # reparented to launchd, but its --path is a live agent's worktree
+    parents = {130: 1, 200: 1}
+    games = {130: "godot --path /w/.wt-a -- --state-port 11020", 140: "godot --path /w/.wt-gone"}
+    parents[140] = 1
+    assert platform_mod.orphaned_game_pids(games, {200}, {"/w/.wt-a/"}, parents) == {140}
+
+
+def test_no_process_table_means_nothing_is_swept():
+    assert platform_mod.orphaned_game_pids({130: "godot"}, {100}, set(), {}) == set()
+
+
+def test_parent_loop_in_the_process_table_ends():
+    parents = {130: 131, 131: 130}
+    assert platform_mod.orphaned_game_pids({130: "godot"}, {100}, set(), parents) == {130}
+
+
+def test_process_parents_parses_ps(monkeypatch):
+    class _Out:
+        stdout = "    1     0\n  100     1\n  130   100\nbad line here\n"
+    monkeypatch.setattr(platform_mod.subprocess, "run", lambda *a, **k: _Out())
+    assert platform_mod.process_parents() == {1: 0, 100: 1, 130: 100}

@@ -33,14 +33,22 @@ without pausing it.
 | `{"command":"screenshot_b64"}` | `{"image_base64":"<png>"}` |
 | `{"command":"input","type":"click","x":N,"y":N}` | Inject mouse click |
 | `{"command":"input","type":"action","action":"ui_accept"}` | Inject Godot action |
-| `{"command":"press_button","id":"start"}` | Fire button by `qa_label` or node name |
-| `{"command":"a11y_tree"}` | Flat list of all visible interactive elements |
+| `{"command":"input","type":"drag","x1":N,"y1":N,"x2":N,"y2":N,"duration":S}` | Drag over `duration` seconds of wall-clock time; the reply comes after the button is released |
+| `{"command":"press_button","id":"start"}` | Fire button by `qa_label` or node name. Fires even when the button is hidden or disabled; the reply then carries `button_hidden` / `button_disabled` and a `note` |
+| `{"command":"a11y_tree"}` | Flat list of the interactive elements a player can see (a control inside a hidden parent is left out) |
+
+A client has 1 second after connecting to send its command. Only a client that
+sends nothing in that time is treated as a bare connect and answered with
+`state`. (A shorter wait drops commands on a loaded machine or through an ssh
+tunnel: the client gets a state reply and its command is never run.)
 
 ### `state` response shape
 
 ```json
 {
   "timestamp": 1712345678.0,
+  "paused": false,
+  "in_checkpoint": false,
   "scene_tree": {
     "name": "Main", "type": "Node2D", "path": "/root/Main",
     "visible": true, "position": [0, 0],
@@ -163,6 +171,45 @@ The TestHarness server listens on port 11010. The handshake per checkpoint:
 3. Controller sends JSON action: `{"action": "continue"}` or `{"action": "fail", "reason": "..."}`
 4. Game resumes (or marks test failed and halts)
 
+A `{"type":"screenshot"}` request is not an action. Sent at a checkpoint, it is
+answered with `{"image_base64": ...}` as a second line on the same connection
+and the game stays at the checkpoint; the next client is sent the checkpoint
+state again. In the navigation phase (no checkpoint pending) the harness waits
+up to 1 second for the client's command, then answers `{"status":"navigating"}`.
+
+### What a checkpoint means for StateServer commands
+
+The game is paused from `checkpoint()` until the controller's action arrives
+(and goes back to whatever pause state it had before). StateServer keeps
+answering, so the replies say where the game is:
+
+- `state` has `paused` (the game is paused, by anyone) and `in_checkpoint`
+  (the TestHarness is holding it). `harness_poll_state` adds a `note` when
+  `in_checkpoint` is true.
+- `input` and `play_macro` at a checkpoint still reply `ok`, with
+  `in_checkpoint: true` and a `note`: a paused game does not run gameplay
+  input, so the event is most likely dropped. Release the checkpoint with
+  `harness_step`, then send the input again.
+- `press_button` at a checkpoint fires the handler and replies with
+  `in_checkpoint: true` and a `note`: nothing advances until `harness_step`.
+
+Without these fields a dropped key press looks like "the game ignored my
+input" and gets filed as a game bug (Switchyard, 2026-11-17: "Space does not
+retry after defeat" was the harness holding the game paused).
+
+### Harness client rules (`swarm/qa_tools.py`)
+
+- A harness tool connects to its own game's harness port only. It never falls
+  back to neighbouring ports: with several agents running games side by side
+  those belong to other agents' games.
+- `harness_launch_game` starts the game with a renderer (sound on the Dummy
+  driver) so screenshots have pixels, also with the screen locked, and falls back to
+  `--headless` only when no display is available; a headless game answers
+  screenshot requests with an error that says so.
+- The game's stdout/stderr go to `/tmp/godot-harness-<project>-<state_port>.log`
+  (returned as `log`), not to a pipe nobody reads: a game that prints more than
+  the pipe buffer holds would stall.
+
 ---
 
 ## Python client layer
@@ -275,6 +322,16 @@ viewport pixels. Clicks and keys go through Slate (hit-tested like a real
 player); gameplay keys move focus back to the game viewport the way a player
 clicking into the game does, `ui_*` keys keep widget focus for menu navigation.
 Extra fields in `state`: `engine: "unreal"`, `level`, `time_scale`.
+
+The checkpoint and timing rules above hold for the plugin too: `paused` /
+`in_checkpoint` in `state`, the `in_checkpoint` note on `input`, `play_macro`
+and `press_button`, `button_hidden` / `button_disabled` on `press_button`, the
+screenshot at a checkpoint as a second line, the 1 second command wait on both
+ports, and the drag reply after release. While paused, Unreal runs only input
+bindings marked to execute when paused and UMG buttons, so a key sent at a
+checkpoint does nothing (checked on Lantern Keeper, 2026-11-17: `W` at a
+checkpoint left the player where it was; the same key after `harness_step`
+moved it).
 
 Unreal-only command `{"command":"navigation"}` (agent tool `game_navigation`):
 read-only navigation diagnostics for the live game world -- what "show
