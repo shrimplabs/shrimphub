@@ -36,6 +36,8 @@ without pausing it.
 | `{"command":"input","type":"drag","x1":N,"y1":N,"x2":N,"y2":N,"duration":S}` | Drag over `duration` seconds of wall-clock time; the reply comes after the button is released |
 | `{"command":"press_button","id":"start"}` | Fire button by `qa_label` or node name. Fires even when the button is hidden or disabled; the reply then carries `button_hidden` / `button_disabled` and a `note` |
 | `{"command":"a11y_tree"}` | Flat list of the interactive elements a player can see (a control inside a hidden parent is left out) |
+| `{"command":"persistent_press","action":"move_right"}` / `persistent_release` | Hold an input action (`Input.action_press`) until released -- for games that read `is_action_pressed` every physics frame. Unknown action: `{"error":"input action not found: ..."}` |
+| `{"command":"set_time_scale","scale":4.0}` | Run the game at `scale`× (`Engine.time_scale`, clamped to 0.1-10). Reply: `{"ok":true,"time_scale":<applied>}`. The playthrough kit divides its waits by the applied value and falls back to 1.0× when the reply has none |
 
 A client has 1 second after connecting to send its command. Only a client that
 sends nothing in that time is treated as a bare connect and answered with

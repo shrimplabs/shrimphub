@@ -212,6 +212,33 @@ class MilestoneTracker:
 # Real coordinate-based input (NOT StateServer's press_button bypass)
 # ---------------------------------------------------------------------------
 
+def apply_time_scale(client: StateServerClient, requested: float) -> float:
+    """Ask the game to run at `requested`× and return the scale in effect.
+
+    The waits of a run are divided by the returned value, so it has to be what
+    the game says it applied: a StateServer that does not know the command, or
+    one that clamps the value, would otherwise leave the bot waiting too short.
+    Anything but a reply carrying `time_scale` means 1.0×.
+    """
+    try:
+        resp = client.send({"command": "set_time_scale", "scale": requested})
+    except Exception as e:
+        print(f"[playthrough_kit] WARNING: set_time_scale failed ({e}); running at 1.0×")
+        return 1.0
+    applied = resp.get("time_scale") if isinstance(resp, dict) else None
+    if not isinstance(applied, (int, float)) or isinstance(applied, bool) or applied <= 0:
+        reason = resp.get("error") if isinstance(resp, dict) else resp
+        print(f"[playthrough_kit] WARNING: the game did not apply set_time_scale "
+              f"({reason}); running at 1.0×. Its autoload/state_server.gd is older "
+              f"than the swarm template.")
+        return 1.0
+    if abs(applied - requested) > 1e-6:
+        print(f"[playthrough_kit] time_scale {requested}× requested, game applied {applied}×")
+    else:
+        print(f"[playthrough_kit] time_scale set to {applied}×")
+    return float(applied)
+
+
 def click_at(client: StateServerClient, x: float, y: float) -> dict:
     """Inject a real mouse click at game-viewport coordinates (x, y).
 
@@ -644,12 +671,7 @@ def run_bot_cli(
     # Apply time_scale once after ready (skip menu phase at high speed is fine;
     # the game is already on the menu at this point, not mid-physics)
     if time_scale != 1.0:
-        try:
-            client.send({"command": "set_time_scale", "scale": time_scale})
-            print(f"[playthrough_kit] time_scale set to {time_scale}×")
-        except Exception as e:
-            print(f"[playthrough_kit] WARNING: set_time_scale failed ({e}); running at 1.0×")
-            time_scale = 1.0
+        time_scale = apply_time_scale(client, time_scale)
 
     # Optional screen recorder
     recorder: Optional[ScreenRecorder] = None

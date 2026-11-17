@@ -182,6 +182,31 @@ func _dispatch(peer: StreamPeerTCP, raw: String) -> void:
 			await _handle_play_macro(peer, data)
 		"a11y_tree":
 			_handle_a11y_tree(peer)
+		"persistent_press", "persistent_release":
+			# {"command":"persistent_press","action":"move_right"} holds the action
+			# with Input.action_press until persistent_release -- for games that
+			# read Input.is_action_pressed every physics frame, where a one-frame
+			# injected event is not enough.
+			var held_action := str(data.get("action", ""))
+			if not InputMap.has_action(held_action):
+				_send_json(peer, {"error": "input action not found: " + held_action})
+				peer.disconnect_from_host()
+			elif command == "persistent_press":
+				Input.action_press(held_action, float(data.get("strength", 1.0)))
+				_send_ok(peer)
+			else:
+				Input.action_release(held_action)
+				_send_ok(peer)
+		"set_time_scale":
+			# {"command":"set_time_scale","scale":4.0} -- the playthrough kit runs
+			# a bot faster than real time. The reply carries the scale in effect
+			# (clamped), which is what the kit divides its waits by.
+			var requested_scale := float(data.get("scale", 1.0))
+			if not is_finite(requested_scale):
+				requested_scale = 1.0
+			Engine.time_scale = clampf(requested_scale, 0.1, 10.0)
+			_send_json(peer, {"ok": true, "time_scale": Engine.time_scale})
+			peer.disconnect_from_host()
 		_:
 			_send_json(peer, {"error": "unknown command: " + command})
 			peer.disconnect_from_host()
@@ -686,6 +711,7 @@ func _get_state() -> Dictionary:
 		# advance). in_checkpoint: it is TestHarness holding it until harness_step.
 		"paused": get_tree().paused,
 		"in_checkpoint": _harness_in_checkpoint(),
+		"time_scale": Engine.time_scale,
 		"scene_tree": {},
 		"game_state": {},
 	}

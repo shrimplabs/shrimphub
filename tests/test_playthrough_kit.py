@@ -128,3 +128,58 @@ def test_click_label_returns_false_when_bounds_missing():
 def test_click_label_handles_missing_a11y_tree_key():
     client = _RecordingClient()
     assert kit.click_label(client, {}, "start") is False
+
+
+# ---------------------------------------------------------------------------
+# --time-scale: the kit's waits follow what the game applied, not what was asked
+# ---------------------------------------------------------------------------
+
+class _ScaleClient:
+    def __init__(self, reply):
+        self.reply = reply
+        self.sent = []
+
+    def send(self, payload):
+        self.sent.append(payload)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+def test_time_scale_is_what_the_game_applied(capsys):
+    client = _ScaleClient({"ok": True, "time_scale": 4.0})
+    assert kit.apply_time_scale(client, 4.0) == 4.0
+    assert client.sent == [{"command": "set_time_scale", "scale": 4.0}]
+    assert "time_scale set to 4.0" in capsys.readouterr().out
+
+
+def test_time_scale_clamped_by_the_game_is_used(capsys):
+    assert kit.apply_time_scale(_ScaleClient({"ok": True, "time_scale": 10.0}), 50.0) == 10.0
+    assert "game applied 10.0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("reply", [
+    {"error": "unknown command: set_time_scale"},   # a StateServer older than the template
+    {"ok": True},
+    {"ok": True, "time_scale": 0},
+    {"ok": True, "time_scale": "4"},
+    None,
+    ConnectionError("refused"),
+])
+def test_time_scale_falls_back_to_real_time_when_not_applied(reply, capsys):
+    assert kit.apply_time_scale(_ScaleClient(reply), 4.0) == 1.0
+    assert "running at 1.0" in capsys.readouterr().out
+
+
+def test_godot_template_answers_the_commands_the_kit_sends():
+    # The kit sent set_time_scale for months while the Godot template answered
+    # "unknown command"; three projects' agents added it to their own copy.
+    from pathlib import Path
+    import re
+    root = Path(kit.__file__).resolve().parents[2]
+    template = (root / "templates/godot/autoload/state_server.gd").read_text()
+    sent = set(re.findall(r'"command":\s*"([a-z_0-9]+)"', Path(kit.__file__).read_text()))
+    # qa_merge / qa_buy are per-game commands a project adds for its own bot.
+    sent -= {"qa_merge", "qa_buy"}
+    missing = sorted(c for c in sent if f'"{c}"' not in template)
+    assert not missing, f"playthrough kit sends commands the Godot template does not handle: {missing}"

@@ -805,6 +805,8 @@ Vision tools live in `swarm/qa_tools.py` and `swarm/vision.py`. The vision backe
 | `{"command":"input","type":"action","action":"ui_accept"}` | Inject Godot action |
 | `{"command":"press_button","id":"..."}` | Find button by node name **or `qa_label` metadata**, fire it. Fires even when the button is hidden or disabled; the reply then says so (`button_hidden` / `button_disabled`) |
 | `{"command":"a11y_tree"}` | Flat list of all visible interactive UI elements |
+| `{"command":"persistent_press","action":"move_right"}` / `persistent_release` | Hold an input action (`Input.action_press`) until released -- for games that read `is_action_pressed` every physics frame. Unknown action: `{"error":"input action not found: ..."}` |
+| `{"command":"set_time_scale","scale":4.0}` | Run the game at `scale`× (clamped 0.1-10); reply `{"ok":true,"time_scale":<applied>}`. Sent by the playthrough kit's `--time-scale`, which uses the applied value (1.0× when a game's older StateServer does not know the command) |
 
 ### StateServer `state` response shape
 
