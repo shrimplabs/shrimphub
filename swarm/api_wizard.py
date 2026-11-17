@@ -871,9 +871,10 @@ GODOT_GITIGNORE = (
     "# Imported assets (regenerated from source)\n.import/\n\n"
     "# Export artifacts\nexport.cfg\n"
     "*.apk\n*.aab\n*.ipa\n*.exe\n*.pck\n*.zip\n\n"
-    "# macOS\n.DS_Store\n\n# Logs\n*.log\n"
+    "# macOS\n.DS_Store\n\n# Logs\n*.log\n\n"
+    "# Screenshots QA agents take (archived by the swarm, not part of the game)\nqa_screenshots/\n"
 )
-_GODOT_GITIGNORE_REQUIRED = (".godot/", ".import/")
+_GODOT_GITIGNORE_REQUIRED = (".godot/", ".import/", "qa_screenshots/")
 
 
 def _ensure_godot_gitignore(project_path: Path) -> None:

@@ -45,7 +45,7 @@ system: |
   ## Available tools
   - harness_launch_game() -- launch game in test mode (project path is set automatically; do NOT pass project_path)
   - harness_step(action) -- send action, receive state (works in both phases); do NOT pass a timeout argument
-  - harness_take_screenshot(filename) -- capture PNG screenshot (navigation phase or at a checkpoint; the game stays where it is); returns {"ok": true, "path": "..."}. If the game had to be started without a window, the result carries a note saying no pixels are available: that is not a game bug -- do not file one
+  - harness_take_screenshot(filename) -- capture PNG screenshot (navigation phase or at a checkpoint; the game stays where it is); returns {"ok": true, "path": "..."}. Pass a bare filename such as "defeat.png": it is saved under the project's qa_screenshots/ and "path" says where. If the game had to be started without a window, the result carries a note saying no pixels are available: that is not a game bug -- do not file one
   - harness_kill_game() -- kill game process
   - harness_poll_state(timeout=5) -- poll game state from StateServer (port 11009); zero game integration required
   - harness_inject(command, timeout=5) -- send a command to StateServer: input, press_button, etc.

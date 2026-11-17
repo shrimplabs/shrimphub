@@ -1984,7 +1984,9 @@ def harness_take_screenshot(filename: str) -> dict:
     the harness answers with the picture.  At a checkpoint it sends the
     checkpoint state first, then the picture, and the game stays at the
     checkpoint ("in_checkpoint": True in the result).
-    Returns {"ok": True, "path": filename} or {"ok": False, "error": "..."}.
+    A relative filename is saved under <project>/qa_screenshots; "path" in the
+    result is where the file is.
+    Returns {"ok": True, "path": "<absolute path>"} or {"ok": False, "error": "..."}.
     """
     import socket
     import json as _json
@@ -2016,12 +2018,16 @@ def harness_take_screenshot(filename: str) -> dict:
                 return {"ok": False, "error": CHECKPOINT_SCREENSHOT_ERROR}
         if "image_base64" in resp:
             img_bytes = _b64.b64decode(resp["image_base64"])
-            dirpart = os.path.dirname(filename)
-            if dirpart:
-                os.makedirs(dirpart, exist_ok=True)
-            with open(filename, "wb") as f:
-                f.write(img_bytes)
-            result = {"ok": True, "path": filename}
+            out_path = _harness_screenshot_path(filename)
+            try:
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(img_bytes)
+            except OSError as e:
+                # The game answered with a picture; only saving it failed.
+                return {"ok": False, "error": f"could not save the screenshot to {out_path}: {e}",
+                        "note": SCREENSHOT_SAVE_NOTE}
+            result = {"ok": True, "path": out_path}
             if at_checkpoint:
                 result["in_checkpoint"] = True
             return result
@@ -2031,6 +2037,30 @@ def harness_take_screenshot(filename: str) -> dict:
     finally:
         if s:
             s.close()
+
+
+SCREENSHOT_SAVE_NOTE = (
+    "The game returned the picture; writing the file failed. This is a problem with the "
+    "path or the tool, not a game bug -- do not file one against the project. Pass a bare "
+    "filename (saved under the project's qa_screenshots/) and, if that also fails, report "
+    "it with report_controller_issue."
+)
+
+
+def _harness_screenshot_path(filename: str) -> str:
+    """Where harness_take_screenshot saves `filename`.
+
+    A relative name goes under <project>/qa_screenshots, the same place
+    take_screenshot uses (gitignored, archived when the worktree is removed).
+    The agent's working directory is the controller checkout, which a
+    sandboxed agent cannot write to.  An absolute path is used as given.
+    """
+    path = Path(filename).expanduser()
+    if not path.suffix:
+        path = path.with_name(path.name + ".png")
+    if not path.is_absolute():
+        path = Path(_project_root()) / "qa_screenshots" / path
+    return str(path)
 
 
 def _no_harness_screenshot(error: str) -> dict:

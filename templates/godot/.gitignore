@@ -20,5 +20,8 @@ export.cfg
 # Logs
 *.log
 
+# Screenshots QA agents take (archived by the swarm, not part of the game)
+qa_screenshots/
+
 # Swarm agent coordination files (ephemeral, must not be committed)
 agent/broadcast/

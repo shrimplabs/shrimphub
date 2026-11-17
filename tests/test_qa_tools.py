@@ -920,6 +920,43 @@ class TestHarnessCheckpointHonesty:
         monkeypatch.setattr(qa_tools, "_harness_connect", lambda port, deadline: _LineSock(reply))
         assert qa_tools.harness_take_screenshot(str(tmp_path / "nav.png")) == {"ok": True, "path": str(tmp_path / "nav.png")}
 
+    def _picture_reply(self):
+        import base64, json
+        return (json.dumps({"status": "navigating", "image_base64": base64.b64encode(b"png").decode()}) + "\n").encode()
+
+    def test_a_bare_filename_is_saved_under_the_projects_qa_screenshots(self, monkeypatch, tmp_path):
+        # The agent's working directory is the controller checkout, which a
+        # sandboxed agent cannot write to (Switchyard QA cycle 3: EPERM, filed
+        # as a game bug).
+        elsewhere = tmp_path / "controller"; elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+        monkeypatch.setattr(qa_tools, "PROJECT_PATH_OVERRIDE", str(tmp_path / "wt"))
+        monkeypatch.setattr(qa_tools, "_harness_connect", lambda port, deadline: _LineSock(self._picture_reply()))
+        result = qa_tools.harness_take_screenshot("defeat.png")
+        saved = tmp_path / "wt" / "qa_screenshots" / "defeat.png"
+        assert result == {"ok": True, "path": str(saved)}
+        assert saved.read_bytes() == b"png"
+        assert list(elsewhere.iterdir()) == []
+
+    def test_a_name_without_a_suffix_gets_png(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(qa_tools, "PROJECT_PATH_OVERRIDE", str(tmp_path))
+        monkeypatch.setattr(qa_tools, "_harness_connect", lambda port, deadline: _LineSock(self._picture_reply()))
+        result = qa_tools.harness_take_screenshot("evidence/level2")
+        assert result["path"] == str(tmp_path / "qa_screenshots" / "evidence" / "level2.png")
+        assert Path(result["path"]).is_file()
+
+    def test_a_picture_that_cannot_be_saved_is_not_reported_as_a_game_failure(self, monkeypatch, tmp_path):
+        blocker = tmp_path / "qa_screenshots"
+        blocker.write_text("a file where the directory should be")
+        monkeypatch.setattr(qa_tools, "PROJECT_PATH_OVERRIDE", str(tmp_path))
+        monkeypatch.setattr(qa_tools, "_harness_headless", True)
+        monkeypatch.setattr(qa_tools, "_harness_connect", lambda port, deadline: _LineSock(self._picture_reply()))
+        result = qa_tools.harness_take_screenshot("defeat.png")
+        assert result["ok"] is False
+        assert "could not save the screenshot" in result["error"]
+        assert "not a game bug" in result["note"] and "report_controller_issue" in result["note"]
+        assert "no renderer" not in result["note"]
+
     def test_old_harness_that_took_the_request_as_the_action_is_reported_plainly(self, monkeypatch, tmp_path):
         # Old game-side harness: checkpoint state, then the connection closes.
         monkeypatch.setattr(qa_tools, "_harness_headless", False)
