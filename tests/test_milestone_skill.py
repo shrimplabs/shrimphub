@@ -279,6 +279,7 @@ def test_a_workers_uncommitted_work_is_refused(ms, tmp_path):
     (clone / "a.txt").write_text("x")
     out = tg(ms, "done", "t1", "--summary", "s", "--from", str(clone), rc=2)
     assert "uncommitted changes" in out and "a.txt" in out
+    assert "steer it with the reason above" in out
     assert state(ms)[0]["t1"]["state"] == "running" and not (ms / "a.txt").exists()
 
 

@@ -185,6 +185,9 @@ at this task left. The label lets `shrimp-pi list` tell you later which
 worker belongs to which task. A research task has no worktree: spawn it
 from the project folder.
 
+The shell that spawns must export the variable the shrimp-pi config names
+as `apiKeyEnv`; a worker without it fails its first model call.
+
 **Wait** with `shrimp-pi wait <worker> --timeout 300 --after <revision>`,
 in the background when several workers run.
 
@@ -203,8 +206,9 @@ ran are measured, the worker's own report is a claim. Then:
 `--from` brings the worker's commits onto the task's branch, then the usual
 gate runs: up to date with the project, check, merge. If it refuses
 (uncommitted files, a failing check), the worker is still there with its
-whole context: steer it with the refusal message, wait, and record again.
-That costs no attempt. Use `$G fail` when steering has stopped helping.
+whole context: steer it with the refusal message (the folder it names is
+the worker's current directory), wait, and record again. That costs no
+attempt. Use `$G fail` when steering has stopped helping.
 
 Once a task is recorded, `shrimp-pi accept <worker> --note "merged as <id>"`
 and `shrimp-pi stop <worker>`. Its folder is kept; nothing is cleaned up

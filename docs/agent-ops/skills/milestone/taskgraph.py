@@ -548,7 +548,7 @@ def take(t, src: str, ref: str):
         raise Bad(f"{src} is not a git checkout")
     dirty = _git(src, "status", "--porcelain").stdout.strip()
     if dirty:
-        raise Refused(f"uncommitted changes in {src}:\n{dirty}\nThe worker has to commit its work first.")
+        raise Refused(f"uncommitted changes in {src}:\n{dirty}\nThe worker has to commit what belongs to the task and remove the rest.")
     f = _git(Path(wt), "fetch", "-q", src, ref)
     if f.returncode != 0:
         raise Refused(f"could not fetch {ref} from {src}: {f.stderr.strip()}")
@@ -896,9 +896,11 @@ def main(argv=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     except Refused as e:
-        print(f"refused, nothing recorded: {e}\n"
-              f"If the agent should try again: fail {getattr(a, 'id', '<id>')} --why \"<the reason above>\"",
-              file=sys.stderr)
+        again = f"fail {getattr(a, 'id', '<id>')} --why \"<the reason above>\""
+        hint = (f"If the worker is still there, steer it with the reason above and record again; that spends "
+                f"no attempt. Otherwise: {again}" if getattr(a, "src", "")
+                else f"If the agent should try again: {again}")
+        print(f"refused, nothing recorded: {e}\n{hint}", file=sys.stderr)
         return 2
     return 0
 
