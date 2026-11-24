@@ -87,7 +87,7 @@ Config: `SWARM_URL` (default `http://localhost:5001`), `SWARM_TOKEN` (if `login_
 
 ## Interactive Task Work (Claude Code)
 
-You can pick up and complete swarm tasks yourself instead of delegating to background agents. Use the `/swarm-task` skill (symlinked from `skills/swarm-task/SKILL.md` into `~/.claude/skills/`):
+You can pick up and complete swarm tasks yourself instead of delegating to background agents. Use the `/swarm-task` skill (`docs/agent-ops/skills/swarm-task.md`; copy it to `~/.claude/skills/swarm-task/SKILL.md` to install):
 
 ```
 /swarm-task                        # pick highest-priority ready task
@@ -96,6 +96,10 @@ You can pick up and complete swarm tasks yourself instead of delegating to backg
 ```
 
 The skill handles claiming (PATCH status→in_progress), doing the work, running tests, and marking complete. It follows the same rules as background agents: no service restarts, one file at a time, fail fast if blocked.
+
+## Milestone skill (the task graph without the controller)
+
+`docs/agent-ops/skills/milestone/` is a self-contained agent skill: `SKILL.md` (instructions for a lead agent) and `taskgraph.py` (Python standard library only, imports nothing from `swarm/`). The lead plans a milestone as a task graph kept in the target project (`.milestone/graph.json` + `events.jsonl`, self-ignored), starts one sub-agent per ready task in its own worktree (`.milestone/wt/<id>`, branch `milestone/<id>`), and records how each ended. Recording the outcome is what rewires the graph, with the same rules as the controller in small: `fail` retries with the failure in the brief, then puts a research task in front, then holds for the user; `blocked` holds with no attempt spent until `unblock --reply`; `continue` merges what exists and moves dependents to a continuation; `insert-fix` goes between a done task and its dependents; `--same-as` carries refile history. `done` merges only after the project's check passes on the task's branch brought up to date; the main checkout only ever fast-forwards. Install by linking the folder into an agent's skills directory (`ln -s "$PWD/docs/agent-ops/skills/milestone" ~/.claude/skills/milestone`). Tests: `tests/test_milestone_skill.py`. Keep it free of controller imports -- it is meant to be usable by people who never run the swarm.
 
 ## Issue Tracking
 

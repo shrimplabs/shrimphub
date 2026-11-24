@@ -73,6 +73,23 @@ Manages the swarm controller runtime.
 
 ---
 
+### 5. milestone
+
+Runs a whole milestone from one agent session, with no controller running: a
+lead agent plans the work as a task graph and starts a sub-agent per task.
+
+**Location:** `docs/agent-ops/skills/milestone/` (`SKILL.md` + `taskgraph.py`)
+
+**Triggers:** "work through this milestone", "do the whole 0.3 milestone with sub-agents", "/milestone"
+
+**What it does:**
+- Keeps the task graph in the project (`.milestone/`, ignored by git); no server, Python standard library only
+- Gives each task its own git worktree and branch; a branch is merged only after the project's check passes on it
+- Changes the graph by how each task ended: retry with the failure, research in front of a task that keeps failing, a continuation that dependents move to, a hold until the user answers a blocked report
+- Self-contained: copy or link the folder into an agent's skills directory (e.g. `~/.claude/skills/milestone`)
+
+---
+
 ## Workflow Example
 
 ### Create → Plan → Run
@@ -238,7 +255,10 @@ docs/agent-ops/
 ├── SKILL.md
 ├── SKILLS.md
 └── skills/
+    ├── milestone/            (SKILL.md + taskgraph.py, self-contained)
+    ├── swarm-delegate.md
+    ├── swarm-manager.md
     ├── swarm-project-creator.md
     ├── swarm-task-planner.md
-    └── swarm-manager.md
+    └── swarm-task.md
 ```
