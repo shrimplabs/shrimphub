@@ -97,6 +97,8 @@ Starting sub-agents:
 - **Other harnesses:** whatever starts a separate agent run with a prompt
   (a sub-agent tool, or a headless run of the same CLI started in the
   task's worktree). If only one can run at a time, `$G set max_parallel 1`.
+- **Sandboxed workers that get their own clone** (Pi workers through
+  shrimp-pi): see "Workers in their own copy" below.
 
 ## 3. Record how each task ended
 
@@ -160,6 +162,60 @@ Otherwise stay quiet while it runs. At the end, report: what was built
 agents noticed that you did not act on, and where the record is
 (`.milestone/`, branches `milestone/<id>`).
 
+## Workers in their own copy (shrimp-pi)
+
+A sandboxed worker cannot work in the task's worktree: it gets a private
+clone of the project and sees nothing else on the machine.
+[shrimp-pi](https://github.com/shrimplabs/shrimp-pi) runs Pi coding agents
+this way, so a milestone can hand its tasks to another model (a cheaper or
+a local one) while you stay the lead. Its own skill explains its commands;
+this is how they fit the loop. You can mix: `--copy` is chosen per start.
+
+**Start.** `$G start <id> --copy --json` gives a brief that names no path
+and leaves the format of the final report to the worker's own system. Save
+the brief to a file and spawn from the task's worktree, not from the
+project:
+
+```
+shrimp-pi spawn --repo <worktree from the json> --task <brief file> --label <id>
+```
+
+The worktree holds everything merged so far plus whatever earlier attempts
+at this task left. The label lets `shrimp-pi list` tell you later which
+worker belongs to which task. A research task has no worktree: spawn it
+from the project folder.
+
+**Wait** with `shrimp-pi wait <worker> --timeout 300 --after <revision>`,
+in the background when several workers run.
+
+**Record.** Read `shrimp-pi review <worker>`: the diff and the commands it
+ran are measured, the worker's own report is a claim. Then:
+
+| The worker | You run |
+|---|---|
+| reports its work ready for review | `$G done <id> --summary "…" --from <workspaceDir>` |
+| reports a checkpoint: more than one run | `$G continue <id> --summary "…" --left "…" --from <workspaceDir>` |
+| asks something the brief or the plan answers | `shrimp-pi steer <worker> --message "…"`, wait again. Nothing to record. |
+| is blocked on what only the user can give | `$G blocked <id> …` and tell the user. After `$G unblock`, `$G start <id> --copy` and steer the same worker with the reply; spawn a new one only if it is gone. |
+| tried and says it does not work | `$G fail <id> --why "…"` |
+| died (`FAILED`: daemon lost, provider error, timeout) | Not the task's fault. `shrimp-pi recover <worker>` and steer it to resume; if that fails, `$G release <id>`, which spends no attempt. |
+
+`--from` brings the worker's commits onto the task's branch, then the usual
+gate runs: up to date with the project, check, merge. If it refuses
+(uncommitted files, a failing check), the worker is still there with its
+whole context: steer it with the refusal message, wait, and record again.
+That costs no attempt. Use `$G fail` when steering has stopped helping.
+
+Once a task is recorded, `shrimp-pi accept <worker> --note "merged as <id>"`
+and `shrimp-pi stop <worker>`. Its folder is kept; nothing is cleaned up
+for you.
+
+Two things differ from a worktree sub-agent: the worker cannot reach
+`$MILESTONE_ROOT`, so a check that needs something outside git (a
+virtualenv in the main checkout) runs only at the gate, not in the
+worker; and the parallel limit should be what the model endpoint can
+serve (`$G set max_parallel <n>`).
+
 ## Picking up again
 
 The graph survives a closed session. On return, `$G status`:
@@ -167,6 +223,8 @@ The graph survives a closed session. On return, `$G status`:
 - A task shown as `running` whose agent is gone: look at its worktree. If
   the work is complete and committed, record it `done`; otherwise
   `$G release <id>` returns it to the queue without spending an attempt.
+- With shrimp-pi workers, `shrimp-pi list` shows which are still alive
+  (the label is the task id); wait on those instead of releasing them.
 - Then continue the loop in section 2.
 
 ## Reference
@@ -174,10 +232,11 @@ The graph survives a closed session. On return, `$G status`:
 ```
 init "<title>" [--check CMD] [--max-parallel N] [--max-attempts N] [--no-worktrees]
 add --file tasks.json | add "<title>" [--desc] [--type] [--after ID] [--files a,b] [--done-when] [--same-as ID]
-ready [--all] [--json]        start ID [--json]        brief ID
-done ID --summary S [--no-merge]      fail ID --why S
+ready [--all] [--json]        start ID [--json] [--copy]      brief ID
+done ID --summary S [--no-merge] [--from DIR [--ref R]]       fail ID --why S
 blocked ID --why S [--done S] [--left S]      unblock ID --reply S
-continue ID --summary S --left S [--title S]  insert-fix ID --title S [--desc S] [--files a,b]
+continue ID --summary S --left S [--title S] [--from DIR [--ref R]]
+insert-fix ID --title S [--desc S] [--files a,b]
 cancel ID --why S    release ID    note ID "text"    dep add|rm ID DEP
 set KEY VALUE        status [--json]    show ID      log [-n N]
 cleanup              remove worktree folders of finished tasks; branches are kept

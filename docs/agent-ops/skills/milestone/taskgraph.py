@@ -34,9 +34,9 @@ ENDINGS = """How to end. All four are acceptable endings; pick the one that is t
 - failed: you tried and it does not work. Say what you tried and what happened; the next attempt starts from your notes.
 - blocked: you cannot finish from where you are: a tool, service, file, credential or decision you do not have. Do not build a stand-in or work around it. Keep what is sound, and say what you did, what is left and exactly what you would need.
 - continue: the task is bigger than one run. Keep what works and say what is left; another agent picks it up.
-If you notice a problem outside this task, do not fix it. List it under NOTICED and the lead will add it to the plan.
+If you notice a problem outside this task, do not fix it. {noticed}"""
 
-End your final message with this block:
+BLOCK = """End your final message with this block:
 OUTCOME: done | failed | blocked | continue
 SUMMARY: what you did and what changed, two or three sentences
 WHY: (failed or blocked) what stopped you
@@ -273,6 +273,7 @@ def brief(g, root: Path, t) -> str:
     cfg, L = g["config"], []
     research = t["type"] == "research"
     wt = t.get("worktree")
+    copy = bool(t.get("copy"))
     L.append(f'You are doing one task of a larger piece of work: "{g["milestone"]}". A lead agent planned it, '
              "runs other tasks next to yours, and will read only your final message.")
     L += ["", f"TASK {t['id']}: {t['title']}"]
@@ -284,9 +285,17 @@ def brief(g, root: Path, t) -> str:
         L.append("Files it is expected to touch: " + ", ".join(t["files"]))
     L.append("")
     if research:
-        L.append(f"This is a research task. Read and run whatever helps you find out, in {root}, but do not "
+        where = "your own copy of the project (your current directory)" if copy else str(root)
+        L.append(f"This is a research task. Read and run whatever helps you find out, in {where}, but do not "
                  "change project files and do not commit. Your SUMMARY is the deliverable: it is handed to "
                  "the agent that does the work, so make it specific.")
+    elif copy:
+        L.append("You work in your own copy of the project: your current directory, on the branch checked out "
+                 "there. Use it for every command and file path. Commit your work on that branch before you "
+                 "finish. Do not merge, push or switch branches.")
+        if cfg.get("check"):
+            L.append(f"Before your work is merged this is run on it and must pass: `{cfg['check']}`. "
+                     "Run it yourself first.")
     elif wt:
         L.append(f"Work only in {wt} (git branch {t['branch']}). Use that directory for every command and "
                  f"file path: the main checkout at {root} and the other worktrees belong to other agents. "
@@ -327,7 +336,10 @@ def brief(g, root: Path, t) -> str:
         L += [f"- attempt {h['attempt']}: {h['why']}" for h in fails[-4:]]
         if len(fails) >= 2:
             L.append("The same approach has failed more than once. Try a different one.")
-        if wt:
+        if copy:
+            L.append("Your copy may start with commits from those attempts. Build on them or undo them, "
+                     "whichever is right.")
+        elif wt:
             L.append("Your worktree still holds the earlier commits. Build on them or undo them, whichever is right.")
     holds = [h for h in t["history"] if h["outcome"] == "blocked"]
     if holds:
@@ -339,7 +351,14 @@ def brief(g, root: Path, t) -> str:
     if t.get("notes"):
         L += ["", "Notes from the lead:"] + [f"- {n}" for n in t["notes"][-5:]]
     committed = "" if research else (" and committed" if wt else "")
-    L += ["", ENDINGS.format(committed=committed)]
+    if copy:
+        L += ["", ENDINGS.format(committed=committed, noticed="Report it and the lead will add it to the plan."),
+              "", "The system that runs you says how to format your final report. In it, say which of the four "
+              "endings is true; for failed or blocked, what stopped you; for blocked or continue, what is left; "
+              "and anything you noticed outside this task."]
+    else:
+        L += ["", ENDINGS.format(committed=committed,
+                                 noticed="List it under NOTICED and the lead will add it to the plan."), "", BLOCK]
     return "\n".join(L)
 
 
@@ -493,6 +512,10 @@ def cmd_start(store, a):
             waiting = [d for d in t["deps"] if d in g["tasks"] and g["tasks"][d]["status"] != "done"]
             raise Bad(f"{a.id} is {state}" + (f", waiting for {', '.join(waiting)}" if state == "waiting" else ""))
         make_worktree(store, g, t)
+        if a.copy and not (t.get("worktree") or t["type"] == "research"):
+            raise Bad("--copy is for a worker in its own clone of the task's worktree, and this milestone runs "
+                      "without worktrees")
+        t["copy"] = bool(a.copy)
         t["status"], t["attempts"], t["started"] = "running", t["attempts"] + 1, now()
         text = brief(g, store.root, t)
     store.event("start", t["id"], attempt=t["attempts"])
@@ -515,13 +538,39 @@ def _running(g, tid):
     return t
 
 
-def _gated(store, tid, merge=True):
+def take(t, src: str, ref: str):
+    """Bring a worker's commits from its own copy of the project onto the task's branch."""
+    wt = t.get("worktree")
+    if not wt or not Path(wt).exists():
+        raise Bad(f"--from needs the task's worktree, and {t['id']} has none")
+    src = str(Path(src).expanduser().resolve())
+    if not Path(src).is_dir() or _git(src, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+        raise Bad(f"{src} is not a git checkout")
+    dirty = _git(src, "status", "--porcelain").stdout.strip()
+    if dirty:
+        raise Refused(f"uncommitted changes in {src}:\n{dirty}\nThe worker has to commit its work first.")
+    f = _git(Path(wt), "fetch", "-q", src, ref)
+    if f.returncode != 0:
+        raise Refused(f"could not fetch {ref} from {src}: {f.stderr.strip()}")
+    m = _git(Path(wt), "merge", "--no-edit", "FETCH_HEAD")
+    if m.returncode != 0:
+        files = _git(Path(wt), "diff", "--name-only", "--diff-filter=U").stdout.split()
+        _git(Path(wt), "merge", "--abort")
+        raise Refused(f"the work in {src} conflicts with {t['branch']} in: {', '.join(files) or m.stderr.strip()}. "
+                      f"Start the worker's copy from {wt} so it builds on the task's branch.")
+
+
+def _gated(store, tid, merge=True, src="", ref="HEAD"):
     """Run the merge gate for a running task outside the graph lock (a check can take minutes)."""
     g = store.load()
     t = _running(g, tid)
+    if src and t["type"] == "research":
+        raise Bad(f"{tid} is a research task; it has no work to take")
     if not merge or t["type"] == "research":
         return ""
     with store.lock("merge.lock"):
+        if src:
+            take(t, src, ref)
         return gate(store, g, t)
 
 
@@ -536,7 +585,9 @@ def _finish(g, t, summary, commit, outcome="done"):
 
 
 def cmd_done(store, a):
-    commit = _gated(store, a.id, merge=not a.no_merge)
+    if a.src and a.no_merge:
+        raise Bad("--from brings work in to be merged; it does not go with --no-merge")
+    commit = _gated(store, a.id, merge=not a.no_merge, src=a.src, ref=a.ref)
     with store.edit() as g:
         t = _running(g, a.id)
         before = {x["id"] for x in _ready(g)}
@@ -606,7 +657,7 @@ def cmd_unblock(store, a):
 
 
 def cmd_continue(store, a):
-    commit = _gated(store, a.id)
+    commit = _gated(store, a.id, src=a.src, ref=a.ref)
     with store.edit() as g:
         t = _running(g, a.id)
         movers = [d for d in dependents(g, t["id"]) if d["status"] not in CLOSED]
@@ -808,16 +859,21 @@ def main(argv=None) -> int:
         (("--files",), {"help": "comma-separated paths the task will touch"}),
         (("--done-when",), {"default": ""}), (("--same-as",), {"help": "a done task whose problem came back"}), JSON)
     cmd("ready", cmd_ready, "tasks that can start now", (("--all",), {"action": "store_true"}), JSON)
-    cmd("start", cmd_start, "mark a ready task running and print its sub-agent brief", ID, JSON)
+    FROM = ((("--from",), {"dest": "src", "default": "",
+                           "help": "the worker's own copy of the project; its commits are brought onto the task's branch first"}),
+            (("--ref",), {"default": "HEAD", "help": "what to take from --from (default: what is checked out there)"}))
+    cmd("start", cmd_start, "mark a ready task running and print its sub-agent brief", ID, JSON,
+        (("--copy",), {"action": "store_true",
+                       "help": "the sub-agent works in its own copy of the project (a sandboxed worker), not in the worktree"}))
     cmd("brief", cmd_brief, "print a task's brief again", ID)
     cmd("done", cmd_done, "check, merge and record a finished task", ID, (("--summary",), {"required": True}),
-        (("--no-merge",), {"action": "store_true"}))
+        (("--no-merge",), {"action": "store_true"}), *FROM)
     cmd("fail", cmd_fail, "record a failed attempt", ID, (("--why",), {"required": True}))
     cmd("blocked", cmd_blocked, "hold a task the agent could not finish", ID, (("--why",), {"required": True}),
         (("--done",), {}), (("--left",), {}))
     cmd("unblock", cmd_unblock, "release a held task with the user's answer", ID, (("--reply",), {"required": True}))
     cmd("continue", cmd_continue, "merge what exists and hand the rest to a new task", ID,
-        (("--summary",), {"required": True}), (("--left",), {"required": True}), (("--title",), {}))
+        (("--summary",), {"required": True}), (("--left",), {"required": True}), (("--title",), {}), *FROM)
     cmd("insert-fix", cmd_insert_fix, "put a fix task between a done task and what follows it", ID,
         (("--title",), {"required": True}), (("--desc",), {"default": ""}),
         (("--files",), {"help": "comma-separated paths the fix will touch (default: the fixed task's)"}))

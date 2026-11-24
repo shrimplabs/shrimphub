@@ -225,6 +225,101 @@ def test_parallel_branches_both_land(ms):
     assert json.loads(tg(ms, "status", "--json"))["finished"] is True
 
 
+def worker_copy(repo, tid, tmp_path, name="worker"):
+    """What a sandboxed worker gets: its own clone of the task's worktree, on a branch of its own."""
+    clone = tmp_path / name
+    sh(tmp_path, "git", "clone", "-q", "--no-hardlinks", str(wt_of(repo, tid)), str(clone))
+    sh(clone, "git", "checkout", "-q", "-b", f"worker/{name}")
+    return clone
+
+
+def test_copy_brief_names_no_path_and_leaves_the_report_format_to_the_worker(ms):
+    add(ms, [{"title": "parser", "desc": "write it"}])
+    out = json.loads(tg(ms, "start", "t1", "--copy", "--json"))
+    assert out["worktree"] == str(wt_of(ms, "t1"))
+    brief = out["brief"]
+    assert "your own copy of the project" in brief and "test ! -f BROKEN" in brief
+    assert str(ms) not in brief and "OUTCOME:" not in brief
+    for ending in ("- done:", "- failed:", "- blocked:", "- continue:"):
+        assert ending in brief
+    assert tg(ms, "brief", "t1").strip() == brief.strip()
+    tg(ms, "release", "t1")
+    assert "OUTCOME:" in tg(ms, "start", "t1")
+
+
+def test_copy_brief_for_research_and_without_worktrees(ms, tmp_path):
+    add(ms, [{"title": "why is it slow", "type": "research"}])
+    brief = tg(ms, "start", "t1", "--copy")
+    assert "your own copy of the project" in brief and str(ms) not in brief and "OUTCOME:" not in brief
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    sh(plain, "git", "init", "-q", "-b", "main")
+    commit(plain, "README.md")
+    tg(plain, "init", "No worktrees", "--no-worktrees")
+    add(plain, [{"title": "a"}])
+    assert "without worktrees" in tg(plain, "start", "t1", "--copy", rc=1)
+    assert state(plain)[0]["t1"]["state"] == "ready"
+
+
+def test_done_takes_the_work_from_a_workers_copy(ms, tmp_path):
+    add(ms, [{"title": "a"}, {"title": "b", "depends_on": [0]}])
+    tg(ms, "start", "t1", "--copy")
+    clone = worker_copy(ms, "t1", tmp_path)
+    commit(clone, "a.txt")
+    out = tg(ms, "done", "t1", "--summary", "a exists", "--from", str(clone))
+    assert "merged at" in out and "now ready: t2" in out
+    assert (ms / "a.txt").exists()
+    assert sh(ms, "git", "rev-parse", "HEAD") == sh(ms, "git", "rev-parse", "milestone/t1")
+
+
+def test_a_workers_uncommitted_work_is_refused(ms, tmp_path):
+    add(ms, [{"title": "a"}])
+    tg(ms, "start", "t1", "--copy")
+    clone = worker_copy(ms, "t1", tmp_path)
+    (clone / "a.txt").write_text("x")
+    out = tg(ms, "done", "t1", "--summary", "s", "--from", str(clone), rc=2)
+    assert "uncommitted changes" in out and "a.txt" in out
+    assert state(ms)[0]["t1"]["state"] == "running" and not (ms / "a.txt").exists()
+
+
+def test_work_that_fails_the_check_stays_on_the_branch_for_the_next_worker(ms, tmp_path):
+    add(ms, [{"title": "a"}])
+    tg(ms, "start", "t1", "--copy")
+    clone = worker_copy(ms, "t1", tmp_path)
+    commit(clone, "BROKEN")
+    tg(ms, "done", "t1", "--summary", "s", "--from", str(clone), rc=2)
+    assert not (ms / "BROKEN").exists()
+    tg(ms, "fail", "t1", "--why", "the check fails")
+    assert "may start with commits from those attempts" in tg(ms, "start", "t1", "--copy")
+    again = worker_copy(ms, "t1", tmp_path, "second")
+    assert (again / "BROKEN").exists()
+    sh(again, "git", "rm", "-q", "BROKEN")
+    sh(again, "git", "commit", "-qm", "undo")
+    commit(again, "a.txt")
+    tg(ms, "done", "t1", "--summary", "s", "--from", str(again))
+    assert (ms / "a.txt").exists() and not (ms / "BROKEN").exists()
+
+
+def test_continue_takes_the_work_from_a_workers_copy(ms, tmp_path):
+    add(ms, [{"title": "a"}])
+    tg(ms, "start", "t1", "--copy")
+    clone = worker_copy(ms, "t1", tmp_path)
+    commit(clone, "half.txt")
+    tg(ms, "continue", "t1", "--summary", "half", "--left", "the rest", "--from", str(clone))
+    assert (ms / "half.txt").exists() and state(ms)[0]["t2"]["state"] == "ready"
+
+
+def test_from_is_turned_down_where_it_cannot_apply(ms, tmp_path):
+    add(ms, [{"title": "a"}, {"title": "look", "type": "research"}])
+    tg(ms, "start", "t1", "--copy")
+    tg(ms, "start", "t2")
+    clone = worker_copy(ms, "t1", tmp_path)
+    assert "not a git checkout" in tg(ms, "done", "t1", "--summary", "s", "--from", str(tmp_path / "nope"), rc=1)
+    assert "--no-merge" in tg(ms, "done", "t1", "--summary", "s", "--from", str(clone), "--no-merge", rc=1)
+    assert "research task" in tg(ms, "done", "t2", "--summary", "s", "--from", str(clone), rc=1)
+    assert state(ms)[0]["t1"]["state"] == "running"
+
+
 def test_graph_is_found_from_inside_a_worktree(ms):
     add(ms, [{"title": "a"}])
     tg(ms, "start", "t1")

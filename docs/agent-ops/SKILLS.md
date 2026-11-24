@@ -86,6 +86,7 @@ lead agent plans the work as a task graph and starts a sub-agent per task.
 - Keeps the task graph in the project (`.milestone/`, ignored by git); no server, Python standard library only
 - Gives each task its own git worktree and branch; a branch is merged only after the project's check passes on it
 - Changes the graph by how each task ended: retry with the failure, research in front of a task that keeps failing, a continuation that dependents move to, a hold until the user answers a blocked report
+- Sub-agents can be the lead's own (in the task's worktree) or sandboxed Pi workers run through [shrimp-pi](https://github.com/shrimplabs/shrimp-pi) (`start --copy`, `done --from <clone>`), so the tasks can go to a cheaper or local model
 - Self-contained: copy or link the folder into an agent's skills directory (e.g. `~/.claude/skills/milestone`)
 
 ---
