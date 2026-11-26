@@ -77,6 +77,15 @@ def register_routes(app, agent_tracker, orchestrator, db, data_dir, _last_monito
                             agent.metadata["cache_write_tokens"] = tok.get("cache_write", 0)
                     except Exception:
                         pass
+        for agent in agents:
+            # Which router backends answered this agent's calls (llm_utils._note_served_by).
+            if agent.task_id:
+                try:
+                    served = Path(data_dir) / f"agent_{agent.task_id}_served.json"
+                    if served.exists():
+                        agent.metadata["served_by"] = json.loads(served.read_text())
+                except Exception:
+                    pass
         import re as _re
         result = []
         for a in agents:

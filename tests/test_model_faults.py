@@ -105,3 +105,28 @@ def test_health_scan_reports_recent_faults_only(tmp_path):
     (tmp_path / "agent_dddd4444-ok.log").write_text("[LLM] in=5 out=40 t=1.0s\n")
     report = model_faults.scan(tmp_path, now=now)
     assert report == {"router/scout/athena": {"empty_replies": 4, "faults": 1, "agents": 2}}
+
+
+def test_the_backend_that_answered_is_counted_for_the_dashboard(fake_router, monkeypatch, tmp_path):
+    monkeypatch.setattr(llm_utils, "_served_by", {})
+    monkeypatch.setattr(rt, "DATA_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(rt, "TASK_ID", "t-served", raising=False)
+    monkeypatch.setattr(rt, "_ROUTING_PHASE", "work", raising=False)
+    for _ in range(2):
+        llm_utils.call_llm("sys", [{"role": "user", "content": "q"}], provider="router")
+    assert json.loads((tmp_path / "agent_t-served_served.json").read_text()) == {"minimax": 2}
+
+
+def test_agents_endpoint_reports_served_by(tmp_path):
+    from swarm.api import create_app
+    app = create_app(config={"workspace": str(tmp_path / "ws")}, data_dir=tmp_path / "data",
+                     config_file=tmp_path / "config.json")
+    from swarm import db
+    from datetime import datetime
+    db.agent_upsert({"id": "agentserved1", "project": "p", "task_type": "feature", "status": "active",
+                     "spawned_at": datetime.now().isoformat(), "pid": 1, "log_path": "", "script_path": "",
+                     "task_id": "t-served"})
+    (tmp_path / "data" / "agent_t-served_served.json").write_text(json.dumps({"mistral-deepseek": 5, "minimax": 1}))
+    agents = app.test_client().get("/api/agents").get_json()["agents"]
+    mine = [a for a in agents if a["id"] == "agentserved1"]
+    assert mine and mine[0]["metadata"]["served_by"] == {"mistral-deepseek": 5, "minimax": 1}

@@ -446,6 +446,13 @@ function createAgentCard(agent, taskDesc) {
             </div>
         </div>` : '';
 
+    // Backends that actually answered (the router can serve a call from
+    // another backend than the configured provider, e.g. a Mistral-first project).
+    const servedBy = Object.entries(meta.served_by || {}).sort((x, y) => y[1] - x[1]);
+    const servedHtml = servedBy.length
+        ? `<div class="agent-stat">Served by <strong>${servedBy.map(([b, n]) => `${escapeHtml(b)} (${n})`).join(' · ')}</strong></div>`
+        : '';
+
     const badgeClass = isActive ? 'in_progress' : statusLabel;
     const badgeLabel = isActive ? 'Running' : statusLabel;
     const shortId = agent.id ? agent.id.slice(0, 8) : '';
@@ -467,6 +474,7 @@ function createAgentCard(agent, taskDesc) {
                 <div class="agent-stat">Type <strong>${agent.task_type || 'refactor'}</strong></div>
                 <div class="agent-stat">Started <strong>${agent.spawned_at ? new Date(agent.spawned_at).toLocaleTimeString() : '—'}</strong></div>
                 ${loopHtml}
+                ${servedHtml}
                 ${agent.exit_code !== undefined ? `<div class="agent-stat">Exit <strong>${agent.exit_code}</strong></div>` : ''}
             </div>
             ${totalTokens > 0 ? `<div style="margin-top:6px"><span class="token-badge">&#x1f4b0; ${(totalTokens/1000).toFixed(1)}k tokens</span></div>` : ''}

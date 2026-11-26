@@ -542,6 +542,26 @@ def _quota_sleep_if_needed(log_fn=None):
 EMPTY_REPLY_LIMIT = 3
 _empty_streak: dict = {}
 _faulted_phases: set = set()      # router phases whose X-Phase hint is dropped
+_served_by: dict = {}              # router backend -> calls it answered for this agent
+
+
+def _note_served_by(backend: str) -> None:
+    """Count which backend answered a call (shrimp-router names it in X-Backend).
+
+    The configured provider (e.g. "minimax") stays the same when the router
+    serves a call from another backend, such as a project that prefers
+    Mistral, so the dashboard shows these counts instead. Written to
+    DATA_DIR/agent_<task>_served.json, which /api/agents reads."""
+    if not backend:
+        return
+    _served_by[backend] = _served_by.get(backend, 0) + 1
+    try:
+        import swarm.agent_runtime as _rt
+        data_dir, task_id = getattr(_rt, "DATA_DIR", ""), getattr(_rt, "TASK_ID", "")
+        if data_dir and task_id:
+            Path(data_dir, f"agent_{task_id}_served.json").write_text(json.dumps(_served_by), encoding="utf-8")
+    except Exception:
+        pass
 _faulted_providers: dict = {}     # provider -> fallback provider
 _fault_retry_depth = 0
 
@@ -887,7 +907,9 @@ def call_llm(sys_prompt: str, messages: list, provider: str | None = None):
                         log(f"Stream error (attempt {attempt+1}/7, retrying in {wait}s): {text[:80]}")
                         time.sleep(wait)
                         continue
-                    log(f"[LLM] in={tokens.get('input',0)} out={tokens.get('output',0)} t={time.time()-_llm_call_t0:.1f}s")
+                    _note_served_by(resp.headers.get("X-Backend", ""))
+                    log(f"[LLM] in={tokens.get('input',0)} out={tokens.get('output',0)} t={time.time()-_llm_call_t0:.1f}s"
+                        + (f" backend={resp.headers.get('X-Backend')}" if resp.headers.get("X-Backend") else ""))
                     if _empty_reply_fault(provider_name, headers.get("X-Phase", ""), resp.headers.get("X-Backend", ""), text, tokens, log):
                         return _retry_after_fault(sys_prompt, messages, provider_name, headers.get("X-Phase", ""), text, tokens, thinking)
                     return text, tokens, thinking
@@ -921,7 +943,9 @@ def call_llm(sys_prompt: str, messages: list, provider: str | None = None):
                 resp = requests.post(url, headers=headers, json=body, timeout=300)
                 if resp.status_code == 200:
                     _text, _tok, _think = _parse_response(resp.json())
-                    log(f"[LLM] in={_tok.get('input',0)} out={_tok.get('output',0)} t={time.time()-_llm_call_t0:.1f}s")
+                    _note_served_by(resp.headers.get("X-Backend", ""))
+                    log(f"[LLM] in={_tok.get('input',0)} out={_tok.get('output',0)} t={time.time()-_llm_call_t0:.1f}s"
+                        + (f" backend={resp.headers.get('X-Backend')}" if resp.headers.get("X-Backend") else ""))
                     if _empty_reply_fault(provider_name, headers.get("X-Phase", ""), resp.headers.get("X-Backend", ""), _text, _tok, log):
                         return _retry_after_fault(sys_prompt, messages, provider_name, headers.get("X-Phase", ""), _text, _tok, _think)
                     return _text, _tok, _think
