@@ -607,9 +607,9 @@ Agent subprocesses reach the API on `:5001` from the same host, so network origi
 
 | Allowed | Denied (403 `agent token not permitted for <METHOD> <path>`) |
 |---------|------|
-| GET on `/api/tasks*`, `/api/task-lookup/*`, `/api/task-history`, `/api/dependencies*`, `/api/broadcast*`, `/api/knowledge*`, `/api/learnings*`, `/api/history`, `/api/health`, `/api/ping`, `/api/quota`, `/api/config` (secrets scrubbed), `/api/projects` (list), `/api/projects/P/...`, `/api/plans/P`, `/api/agents`, `/api/agents/A/...`, `/api/authz` | GET `/api/projects/<other>/...`, `/api/agents/<other>/...`, `/api/providers`, everything else |
-| `POST /api/tasks` (body.project == P), `POST /api/tasks/batch` (all items in P), `POST /api/tasks/batch-status` (all ids in P), `PATCH/PUT /api/tasks/<id>` (task in P, deps in P, no project move), `PUT/POST /api/tasks/<id>/dependencies`, `DELETE /api/tasks/<id>/dependencies/<dep>`, `POST /api/tasks/<id>/reset`, `/insert-after`, `/insert-before-gate`, `POST /api/dependencies/bulk` (all ops in P) | `DELETE /api/tasks/<id>`, `POST /api/tasks/import`, any task mutation touching another project |
-| `POST /api/tools/web_search`, `POST /api/tools/fetch_url` (controller-side fetch: doc allowlist + this agent's own search-result URLs), `POST /api/broadcast/P`, `POST /api/projects/P/lock|unlock|lock-conflict-handoff|notes|push|fetch|controller-issue|blocked` (file-lock endpoints the runtime needs; `controller-issue` is the `report_controller_issue` tool, `blocked` the `report_blocked` tool), `POST /api/agents/A/*`, `/api/kill/A` | `/api/managed-projects`, `/api/provider*`, `/api/max-agents`, `/api/auto-mode`, `/api/auto-scale`, `/api/quota-limit`, `/api/qa-max-cycles`, `/api/strategy`, `/api/thinking`, `/api/mcp-servers`, `/api/adaptive-flat`, `/api/model-policy`, `/api/event-bus`, `/api/auto-replan*`, `/api/spawn*`, `/api/projects/*/spawn|restart|repair|replan|...`, `/api/agents/<other>/kill`, `/api/wizard/*`, `/api/create-project*`, gardener/librarian/cartographer/archaeologist/scheduler/meta-auditor/meta-mode, `/api/blocked-tasks`, `/api/tasks/<id>/unblock`, `/api/unified-chat*`, `/api/chat`, `/api/project-chat`, `/api/log-rotation*`, `POST /api/dependencies/integrity`, `POST /api/config` |
+| GET on `/api/tasks*`, `/api/task-lookup/*`, `/api/task-history`, `/api/dependencies*`, `/api/broadcast*`, `/api/knowledge*`, `/api/learnings*`, `/api/history`, `/api/health`, `/api/ping`, `/api/quota`, `/api/config` (secrets scrubbed), `/api/projects` (list), `/api/projects/P/...`, `/api/plans/P`, `/api/agents`, `/api/agents/active`, `/api/agents/A/...`, `/api/agent/A/...`, `/api/authz` | GET `/api/projects/<other>/...`, `/api/plans/<other>`, `/api/agents/<other>/...`, `/api/providers`, everything else |
+| `POST /api/tasks` (body.project == P), `POST /api/tasks/batch` (all items in P), `POST /api/tasks/batch-status` (all ids in P), `PATCH/PUT /api/tasks/<id>` (task in P, deps in P, no project move, containment and `blocked_report` metadata unchanged), `PUT/POST /api/tasks/<id>/dependencies` (deps in P), `DELETE /api/tasks/<id>/dependencies/<dep>`, `POST /api/tasks/<id>/reset`, `/insert-after`, `/insert-before-gate`, `POST /api/dependencies/bulk` (all ops in P) | `DELETE /api/tasks/<id>`, `POST /api/tasks/import`, `/api/tasks/<id>/containment-release`, any task mutation touching another project |
+| `POST /api/tools/web_search`, `POST /api/tools/fetch_url` (controller-side fetch: doc allowlist + this agent's own search-result URLs), `POST /api/broadcast/P`, `POST /api/projects/P/lock|unlock|lock-conflict-handoff|notes|push|fetch|qa-game|build|controller-issue|blocked` (`lock`/`unlock`/`lock-conflict-handoff` are the file-lock endpoints the runtime needs; `push`/`fetch` the controller-side git; `qa-game`/`build` the remote Unreal worker; `controller-issue` is the `report_controller_issue` tool, `blocked` the `report_blocked` tool), `POST /api/agents/A/*`, `/api/kill/A` | `/api/managed-projects`, `/api/provider*`, `/api/max-agents`, `/api/auto-mode`, `/api/auto-scale`, `/api/quota-limit`, `/api/qa-max-cycles`, `/api/strategy`, `/api/thinking`, `/api/mcp-servers`, `/api/adaptive-flat`, `/api/model-policy`, `/api/event-bus`, `/api/auto-replan*`, `/api/spawn*`, `/api/projects/*/spawn|restart|repair|replan|...`, `/api/agents/<other>/kill`, `/api/kill/<other>`, `/api/wizard/*`, `/api/create-project*`, gardener/librarian/cartographer/archaeologist/scheduler/meta-auditor/meta-mode, `/api/blocked-tasks`, `/api/tasks/<id>/unblock`, `/api/unified-chat*`, `/api/chat`, `/api/project-chat`, `/api/log-rotation*`, `POST /api/dependencies/integrity`, `POST /api/config` |
 
 An unknown or revoked token is always 403. Requests without a token are operator requests: unchanged in `header` mode; in `strict` mode mutations need `X-Swarm-Operator-Token` (or a login session) or get 401 (`/api/login`, `/api/logout`, `/api/session`, `POST /api/telemetry` stay open).
 
@@ -635,21 +635,40 @@ Custom providers can be registered at runtime via `POST /api/provider`.
 
 ```python
 @dataclass
-class Task:
+class Task:                  # swarm/tasks.py
     id: str
     project: str
-    type: str            # feature | bug | refactor | polish | qa | harness_qa | art_pass | playthrough_bot | audit | research | plan | python_plan | project_plan
+    type: str                # see the type list below
     description: str
-    priority: int        # 100=refactor, 80=bug, 50=feature/polish
-    status: str          # pending | in_progress | completed | failed
-    attempts: int        # incremented on each failure
-    max_attempts: int    # default 3; recovery task spawned after this many failures
-    metadata: dict       # last_failure, failure_attempt, diff_stat, is_recovery_task, qa_cycle, blocked_report (held until an operator releases it), refiled_from / possible_refile_of / refile_count, closing_summary, operator_hints, etc.
-    dependencies: list   # task IDs that must complete first (or be absent from DB)
-    run_after: str       # optional ISO datetime; task skipped until this time
+    priority: int = 50       # 100=critical/refactor, 80=bug, 75=qa, 50=feature/polish
+    status: str = "pending"  # pending | in_progress | completed | failed | cancelled
+    created: str             # ISO timestamp
+    started: str | None      # set when the task goes in_progress
+    completed: str | None    # set when it ends (completed, failed or cancelled)
+    agent_id: str | None     # agent running it, or the last one that did
+    dependencies: list       # task IDs that must complete first (or be absent from DB)
+    metadata: dict           # last_failure, failure_attempt, diff_stat, is_recovery_task, qa_cycle, blocked_report (held until an operator releases it), refiled_from / possible_refile_of / refile_count, closing_summary, operator_hints, research_context, worktree_path, etc.
+    acceptance_test: dict | None  # {"lang": "gdscript"|"python", "code": "..."}
+    attempts: int = 0        # incremented on each failure
+    max_attempts: int = 3    # what happens at the cap is set by the escalation policy for the type
+    run_after: str | None    # optional ISO datetime; task skipped until this time
+    plan_id: str | None      # the sprint plan (plans table) that created it
 ```
 
-On failure: if `attempts < max_attempts`, task resets to `pending` with `metadata.last_failure` set. On exhausted attempts: recovery task spawned, dependents reparented.
+Task types the code handles:
+
+| Group | Types |
+|-------|-------|
+| Code work (merged from a worktree, retried, research feeder on exhaustion) | `feature`, `bug`, `refactor`, `polish`, `art_pass`, `playthrough_bot`, `integration` (no prompt of its own; runs with the feature prompt) |
+| QA (stay `failed` on exhaustion) | `qa`, `harness_qa`, `hybrid_qa`, `scenario_qa` |
+| Read-only / planning | `research`, `plan`, `python_plan`, `project_plan`, `audit`, `audit_learnings`, `triage` |
+| Meta-agents (`orchestrator._META_TASK_TYPES`, plus `pruner`) | `gardener`, `librarian`, `meta_auditor`, `cartographer`, `archaeologist`, `meta_scheduler`, `pruner` |
+| Graph control | `phase_gate` -- never given an agent; completed by `POST /api/projects/<name>/phase-gates/<id>/release` |
+| Legacy | `manager`, `project_create` (queued by `POST /api/create-project`); their prompt files are gone and the wrapper bakes an empty prompt |
+
+Any other type string is accepted and runs with the feature prompt.
+
+On failure: if `attempts < max_attempts`, task resets to `pending` with `metadata.last_failure` set. On exhausted attempts the type's escalation policy applies (research feeder for code work, stay `failed` for the rest; see "Escalation and self-healing"). Dependents are not reparented.
 
 ## Data Files
 
@@ -667,72 +686,111 @@ SQLite schema evolution: `swarm/db.py:_evolve_schema()` adds new columns to exis
 
 ## Prompt Types
 
-Prompt YAML files live in `prompts/`. Each maps to a task type:
+Prompt YAML files live in `prompts/`. `swarm_runner.generate_task_script()` renders them (`_load_prompt`, Jinja with `<< >>` / `<% %>` delimiters) and bakes them into the agent's wrapper script; `agent_runtime.main()` then picks one by task type and project kind (`swarm/project_kind.py`). A plugin registered for the task type (`swarm/plugins.py`) replaces the built-in prompt. `swarm/prompts.py` and `prompts/__init__.py` (`PromptLoader`, used by the older `AgentSpawner` class) are not on the agent path.
 
 | File | Task type | Notes |
 |------|-----------|-------|
-| `feature.yaml` | `feature` | Godot feature work |
+| `feature.yaml` | `feature` | Godot feature work; also used for `integration`, for a Godot `refactor` in the flat loop, and for any type without a prompt |
 | `bug.yaml` | `bug` | Godot bug fix |
-| `refactor.yaml` | `refactor` | Code quality / size reduction |
-| `polish.yaml` | `polish` | UX/visual polish |
+| `refactor.yaml` | `refactor` | Code quality / size reduction. Read only as the work-phase profile (see below) |
+| `polish.yaml` | `polish` | UX/visual polish (all project kinds except Python) |
 | `qa.yaml` | `qa` | Vision-capable QA agent |
 | `harness_qa.yaml` | `harness_qa` | Deterministic checkpoint QA |
 | `hybrid_qa.yaml` | `hybrid_qa` | Hybrid vision QA mode |
+| `scenario_qa.yaml` | `scenario_qa` | Scenario-driven QA |
 | `art_pass.yaml` | `art_pass` | Asset integration + visual improvement |
 | `playthrough_bot.yaml` | `playthrough_bot` | Builds a deterministic, zero-LLM-in-loop completion bot for this project on top of `swarm/tools/playthrough_kit.py` |
 | `audit.yaml` | `audit` | Project code audit |
 | `audit_learnings.yaml` | `audit_learnings` | Audit learning accumulation |
 | `research.yaml` | `research` | Read-only research / analysis |
-| `plan.yaml` | `plan` | Universal read-only planner (write-blocked) |
-| `project_plan.yaml` | `project_plan` | Godot sprint planner |
-| `project_create.yaml` | `project_create` | New project scaffolding |
-| `manager.yaml` | `manager` | Dashboard chat manager |
 | `triage.yaml` | `triage` | Issue triage |
-| `python/feature.yaml` | `feature` (Python) | Python feature work |
+| `plan.yaml` | `plan` | Universal read-only planner (write-blocked); used for `plan` on every project kind |
+| `project_plan.yaml` | `project_plan` | Game sprint planner |
+| `gardener.yaml` | `gardener` | Meta-agent |
+| `librarian.yaml` | `librarian` | Meta-agent |
+| `auditor.yaml` | `meta_auditor` | Meta-agent |
+| `cartographer.yaml` | `cartographer` | Meta-agent |
+| `archaeologist.yaml` | `archaeologist` | Meta-agent |
+| `scheduler.yaml` | `meta_scheduler` | Meta-agent |
+| `pruner.yaml` | `pruner` | Judges pending/failed bug tasks; the wrapper pre-loads each with git evidence |
+| `python/feature.yaml` | `feature` (Python) | Python feature work; also every Python task type not listed below (polish, qa, ...) |
 | `python/bug.yaml` | `bug` (Python) | Python bug fix |
-| `python/plan.yaml` | `plan` (Python) | Python read-only planner |
 | `python/refactor.yaml` | `refactor` (Python) | Python refactoring |
+| `python/plan.yaml` | `python_plan` | Python read-only planner (a `plan` task on a Python project uses `plan.yaml`) |
+| `typescript/feature.yaml` `bug.yaml` `refactor.yaml` | `feature` / `bug` / `refactor` (TypeScript) | `package.json` + `tsconfig.json` projects |
+| `unreal/feature.yaml` `bug.yaml` `refactor.yaml` `art_pass.yaml` | `feature` / `bug` / `refactor` / `art_pass` (Unreal) | `.uproject` projects |
 
-`prompts/common/` contains shared fragments included across multiple prompts (acceptance criteria, tool lists, scratchpad, etc.).
+The phase pipeline's work phase (`swarm/phases/work.py::_load_work_profile`) also reads `prompts/<type>.yaml` as a "work profile" for `feature`, `bug`, `polish`, `refactor` and `art_pass`. On Unreal projects it reads `prompts/unreal/<type>.yaml` and has no Godot fallback; the lookup does not distinguish other project kinds.
+
+`prompts/common/` contains shared fragments included across multiple prompts (acceptance criteria, tool lists, scratchpad, etc.). `prompts/python/knowledge-python.md` is not loaded by any code.
 
 `plan` task type: write tools are hard-blocked; creating tasks via the API IS the deliverable.
 
 ## API Endpoints
 
+Routes are registered by `swarm/api.py` and the `swarm/api_*.py` modules. "Operator only" means an agent token gets 403 (see the allow/deny table under Agent API tokens). The dashboard pages and scripts are served from `/`, `/dashboard` and `/dashboard*.js|css`.
+
 ### Core
 - `GET /api/projects` `/api/tasks` `/api/agents`
-- `GET /api/health` -- monitor alive, lag seconds, uptime
-- `POST /api/spawn` -- spawn for a specific project
+- `GET /api/health` -- `status`, `monitor_alive`, `monitor_lag_seconds`, `active_agents`/`max_agents`, `uptime_seconds`, `prompt_warnings`, `running_commit`/`repo_commit`/`code_stale`, frozen-handle counts, shrimp-router check
+- `GET /api/ping`
+- `POST /api/spawn` -- spawn one agent: `{task_id}` runs that task; `{project, type?, description?, priority?}` runs the project's best ready task, or creates one when none is ready. Refused (403) while auto-mode is off unless `force: true`; 507 over the quota limit; 429 at the agent cap (unless `force`)
 - `POST /api/spawn-batch` -- fill all slots (checks quota first)
-- `GET /api/auto-mode` -- returns `{enabled, suspended_for_quota}`
-- `POST /api/auto-mode {"enabled": true}` -- enable auto-mode (clears any suspension)
+- `GET /api/auto-mode` -- returns `{enabled, suspended_for_quota, suspended_for_containment, containment_trip}`
+- `POST /api/auto-mode {"enabled": true}` -- enable auto-mode (clears any suspension; also acknowledges a containment trip)
 - `POST /api/auto-mode {"enabled": false}` -- disable auto-mode (manual off; quota watcher won't auto-resume)
 - `POST /api/auto-mode {"enabled": true, "suspend": true}` -- manually engage quota suspension (auto-mode stays enabled but paused; watcher lifts it automatically when quota drops below threshold)
-- `GET /api/history`
+- `GET /api/quota` -- MiniMax coding-plan quota, passed through from MiniMax; `GET /api/provider-usage` -- subscription usage (percent used) for MiniMax, OpenCode Go and Mistral
+- `GET /api/history?since=2h&limit=` -- archived agents from `data/agent-history.jsonl`; `POST /api/history/prune?hours=24` drops older entries
 - `GET /api/controller-issues?project=&kind=&limit=50` -- the operator inbox: suspected controller bugs agents reported with `report_controller_issue` (`kind=controller`), blocked reports (`blocked`) and releases (`unblocked`) (operator only)
 - `GET /api/blocked-tasks?project=` -- tasks held by a `report_blocked` report, each with the report (operator only)
 - `POST /api/tasks/<id>/unblock {"reply": "..."}` -- release a blocked task; the reply opens the next run's prompt (operator only; 409 when the task is not blocked)
 - `GET /api/unreal-timings?project=&hours=24` -- where Unreal tasks spend time: per-step totals/median/p90 (`slot_wait`, `sync`, `compile`, `editor_script`, `editor_start`, `editor_call`, `game_ready`, each `local`/`remote`) and the costliest tasks. Source: `data/unreal_timings.jsonl`, written by the controller and agents (`swarm/unreal_timing.py`)
+- `GET /api/authz` -- the enforcement mode, whether an operator token is configured, and who the caller is (`principal`)
+- `POST /api/login` `/api/logout`, `GET /api/session` -- session auth (`login_required`)
 
 ### Projects
-- `GET /api/projects/<name>/health` -- score, task counts, avg lines, last commit age
+- `GET /api/projects` -- list; `POST /api/projects {name, profile?, closure_spec?}` -- register a project
+- `GET/PUT/DELETE /api/projects/<name>` -- read, update, or remove from the registry together with all its tasks
+- `GET /api/projects/<name>/health` -- `health_score`, completed/failed counts, avg and max file lines, last commit age
 - `POST /api/projects/<name>/repair` -- reset failed/orphaned tasks, resurrect missing dep tasks
 - `POST /api/projects/<name>/restart` -- reset ALL tasks to pending, attempts=0
-- `POST /api/projects/<name>/scan`
-- `GET/POST /api/projects/<name>/lock` `/unlock` `/locks`
+- `POST /api/projects/<name>/reconcile-head` -- repair the project's HEAD task (`maintenance/project_heads.py`); `POST /api/projects/<name>/cleanup-recovery` -- delete leftover recovery branches
+- `POST /api/projects/<name>/scan` -- rescan source files and mark the project managed; `POST /api/rescan` rescans all
+- `POST /api/projects/<name>/spawn {count, files?, task_type?}` -- create and spawn `count` parallel tasks (default type `refactor`)
+- `POST /api/projects/<name>/replan` -- immediately spawn a `project_plan` task
+- `POST /api/projects/<name>/append-phase {phase_name, overview, tasks, anchor_task_id?}` -- append a validated task DAG phase behind a `phase_gate`; `POST /api/projects/<name>/phase-gates/<gate_id>/release` marks the gate completed
+- `GET /api/projects/<name>/godot-readiness`; `POST /api/projects/<name>/bootstrap {new?}` -- install or refresh the Godot harness (StateServer, TestHarness, GUT, `check_scripts.gd`) in an existing game; `new: true` writes a full skeleton
+- `GET /api/projects/<name>/locks` -- file locks; `POST /api/projects/<name>/lock|unlock {file_path, agent_id, task_id}` -- take/release a file lock (agent runtime)
+- `POST /api/projects/<name>/lock-conflict-handoff {owner_task_id, blocked_task_id, locked_path, task_type, priority, description, dependencies}` -- atomic check-or-create of the continuation task for a lock conflict
+- `GET/POST /api/projects/<name>/notes {notes}` -- free-text project notes (GET also returns the first line of `GAME_DESIGN.md` as `concept`)
+- `POST /api/projects/<name>/fetch` / `push` -- controller-side `git fetch origin` / push of the current branch with the operator's credentials; no arguments, never a force push
+- `POST /api/projects/<name>/qa-game {action: "launch"|"stop"|"log", harness}` -- run an Unreal QA game on the remote worker and tunnel its ports; `{"fallback_local": true}` when there is no reachable worker
+- `POST /api/projects/<name>/build` -- an agent's `unreal_build` on the remote worker from its own worktree; `{"fallback_local": true}` when there is no reachable worker
+- `POST /api/projects/<name>/controller-issue {summary, details}` -- the `report_controller_issue` tool; `POST /api/projects/<name>/blocked` -- the `report_blocked` tool (the task id comes from the agent token)
+- Closure (`swarm/closure/`): `GET /api/projects/<name>/closure`, `GET .../closure/proposal`, `POST .../closure/proposal/apply`, `POST .../closure/spec {profile?, closure_spec}`, `POST .../closure/mode {mode}`, `POST .../closure/doc/regenerate`, `POST .../closure/verify {trigger_task_id?}`, `POST .../closure/repair {verification_run_id}`, `GET .../closure/escalation`, `GET /api/projects/<name>/regressions?status=`
+- Snapshots (`api_snapshots.py`): `POST /api/projects/<name>/snapshot {tag?}` (DB state + git tag), `GET .../snapshots`, `DELETE .../snapshots/<tag>`, `POST .../restore {tag}`, `POST .../clone {tag, new_name, pipeline?, ...}` (clone into a new project, used for experiment arms)
+- Sprint plans (`api_plans.py`): `GET /api/plans`, `GET /api/plans/<project>`, `POST /api/plans/<project>/reset {create_replacement?, delete_cancelled_tasks?}`, `POST /api/plans/<project>/cleanup`
 
 ### Tasks
-- `GET /api/tasks` -- list tasks (default: pending + in_progress + failed); `?include_completed=true` to include completed/cancelled; `?status=X` to filter by exact status; `?project=X` to filter by project
-- `POST /api/tasks` -- create one task `{project, type, description, priority, dependencies, metadata}`
+- `GET /api/tasks` -- list tasks (default: pending + in_progress + failed; failed rows are slimmed to ids/status/deps, full record via `GET /api/tasks/<id>`); `?include_completed=true` to include completed/cancelled; `?status=X` to filter by exact status; `?project=X` to filter by project; `?ids=a,b` to fetch those tasks whatever their status
+- `POST /api/tasks` -- create one task `{project, type, description, priority, dependencies, metadata, max_attempts?, acceptance_test?, id?}`; with no dependencies it is chained to the project HEAD. The response may carry `warning` and `research_first`
 - `GET /api/tasks/<id>` -- get task
-- `PUT/PATCH /api/tasks/<id>` -- update task (merge: only fields present in body are touched)
-- `DELETE /api/tasks/<id>` -- delete task
+- `PUT/PATCH /api/tasks/<id>` -- update task (merge: only fields present in body are touched; a `metadata` value replaces the whole dict)
+- `DELETE /api/tasks/<id>` -- delete task (operator only)
+- `POST /api/tasks/batch-status {ids, status, metadata?}` -- set one status on many tasks (`metadata` is merged in)
 - `GET /api/tasks/<id>/dependencies` -- read dep list
 - `PUT /api/tasks/<id>/dependencies` -- replace full dep list `{dependencies: [...]}`
 - `POST /api/tasks/<id>/dependencies` -- add deps without replacing `{dependency: "<id>"}` or `{dependencies: [...]}`
 - `DELETE /api/tasks/<id>/dependencies/<dep_id>` -- remove single dep edge
-- `POST /api/tasks/<id>/reset` -- reset failed task to pending (clear attempts, add note)
-- `POST /api/history/<agent_id>/requeue` -- resurrect task from agent/task history
+- `GET /api/tasks/<id>/dependents` -- pending/in-progress tasks that depend on it
+- `GET /api/tasks/<id>/delegation` -- children, successor and helper activity of a task that delegated work
+- `POST /api/tasks/<id>/reset {reset_attempts?, note?, description?, max_attempts?}` -- back to pending; attempts cleared unless `reset_attempts: false`; `note` is prepended to the description as a `RECOVERY NOTE`
+- `POST /api/tasks/<id>/insert-after {type, description, priority?, metadata?}` -- create a task that depends on `<id>` and move `<id>`'s dependents onto it
+- `POST /api/tasks/<gate_id>/insert-before-gate {description, type?, priority?, metadata?, id?}` -- the new task takes the pending `phase_gate`'s dependencies and the gate then depends only on it
+- `POST /api/tasks/<id>/containment-release` -- lift a containment-breaker hold (operator only)
+- `GET /api/tasks/export` -- pending tasks as YAML; `POST /api/tasks/import` -- bulk import from YAML or a JSON list (operator only)
+- `POST /api/history/<agent_id>/requeue {note?}` -- resurrect task from agent/task history
 
 #### Batch task creation (`POST /api/tasks/batch`)
 
@@ -759,46 +817,74 @@ Creates multiple tasks in one call with reliable dep wiring. Use this instead of
 - Response includes `id_map: {"0": "<id>", "1": "<id>", ...}` for referencing generated IDs afterward
 
 ### Agents
-- `GET /api/agents/<id>/stream` -- SSE live log stream
-- `POST /api/agents/<id>/kill`
+- `GET /api/agents/<id>` -- agent record; `GET /api/agents/<id>/output` (alias `/api/agent/<id>/output`) -- last 8000 chars of its log, also for agents already archived
+- `GET /api/agents/<id>/stream?tail=200` -- SSE live log stream
+- `POST /api/agents/<id>/kill` (alias `POST /api/kill/<id>`)
+- `POST /api/agents/<id>/hint {message, reason?}` -- inject a message into a running agent; an operator hint is also kept on the task (`metadata.operator_hints`) and every hint is logged to `data/hints.jsonl`
+- `GET /api/agents/active` -- `{active_count, max_active}`
+- `POST /api/agents/reconcile` -- repair drift between DB-tracked agents and live task ownership
+
+### Agent-side tools
+- `POST /api/tools/web_search {query, max_results?}` -- the controller runs the search chain for the agent
+- `POST /api/tools/fetch_url {url, extract_text?}` -- controller-side fetch limited to the doc allowlist (`fetch_url_allowed_hosts`) plus the calling agent's own search-result URLs
+- `GET/POST /api/broadcast/<project>` -- shared knowledge broadcast for a project
 
 ### Unified Chat
 - `POST /api/unified-chat` -- unified co-pilot: `{message, session_id, project?}`; `project` omitted = global scope; returns `{reply, session_id, tool_calls, scope}`
 - `POST /api/unified-chat/<session_id>/stop` -- emergency stop for active tool loop
 - `DELETE /api/unified-chat/<session_id>` -- delete session `{project?}`
 - `DELETE /api/unified-chat/<session_id>/last` -- roll back last exchange `{project?}`
-- `POST /api/chat` -- legacy manager chat (kept for backward compat)
-- `POST /api/project-chat` -- legacy project-scoped conversational control (kept for backward compat)
-- `POST /api/create-project-tasks` -- create tasks from a project overview via LLM
+- `POST /api/project-debug {project, message, session_id}` -- persistent project-scoped debugging chat; `POST /api/project-debug/<session_id>/stop`, `DELETE /api/project-debug/<session_id>` and `DELETE .../last` as for unified chat
+- `POST /api/chat` -- legacy manager chat `{message, history}` (kept for backward compat)
+- `POST /api/project-chat {message, history, project_type}` -- conversational new-project designer: asks questions, then returns a PRD with `tasks_preview` for `/api/create-project-tasks`
+- `POST /api/project-ideas {kind, history}` -- short project ideas for the new-project chat
+- `POST /api/create-project-tasks {project_name, project_type, tasks, ...}` -- create a project and its tasks from a confirmed task list and add it to `managed_projects`
 
 ### Project Creation Wizard
-- `POST /api/wizard/plan` -- generate a project plan (git repo + task DAG) from a description
-- `POST /api/wizard/create` -- execute a wizard plan (create repo, scaffold, seed tasks)
+- `POST /api/wizard/plan {project_name, project_type, description, min_tasks?, max_tasks?}` -- generate a project plan (git repo + task DAG) from a description
+- `POST /api/wizard/create {project_name, project_type, notes, tasks}` -- execute a wizard plan (create repo, scaffold, seed tasks)
+- `POST /api/wizard/imagine {project_type?, hint?}` -- have the LLM invent a project concept
+- `POST /api/wizard/create-instant {project_type?, hint?, count?, min_tasks?, max_tasks?}` -- imagine + plan + create in one call; streams SSE progress
+- `POST /api/create-project {name, description}` -- queue a `project_create` task (on the `_swarm` pseudo-project) and register the project
 
 ### LLM Providers
 - `GET /api/providers` -- all providers + key status
-- `GET/POST /api/provider` -- get/set active provider; POST can register new providers
+- `GET/POST /api/provider` -- get/set active provider `{provider, model?}`; POST can register a new provider with `base_url` and `api_key_env` (or `api_key`)
 
-### Config (all persist to config.json)
-- `GET/POST /api/managed-projects` -- live update managed_projects and paused_projects
-- `GET/POST /api/max-agents` `/api/quota-limit` `/api/pi-subagents` `/api/mcp-servers`
-- `GET/POST /api/qa-max-cycles` -- get/set max QA requeue cycles (default 3)
-- `GET/POST /api/strategy` `/api/strategies`
-- `GET/POST /api/thinking` -- enable/disable thinking budget (MiniMax: budget controls whether thinking blocks appear in response)
-- `GET /api/auto-replan` -- list projects with auto-replan enabled
-- `POST /api/auto-replan/<name>` -- toggle auto-replan for a project (persists to config.json)
+### Config
+These persist to `config.json` unless noted.
+- `GET /api/config` (agents get a copy with secrets removed); `POST /api/config` -- merge keys into the running config, in memory only (not persisted; operator only)
+- `GET/POST /api/managed-projects` -- live update managed_projects and paused_projects (`merge: true` adds without unmanaging others)
+- `GET/POST /api/max-agents {max_active_agents}` `/api/quota-limit {limit_percent}` `/api/mcp-servers {mcp_servers}` `/api/vision-providers`
+- `GET/POST /api/qa-max-cycles {qa_max_cycles}` -- get/set max QA requeue cycles (default 3)
+- `GET /api/strategies`; `GET/POST /api/strategy {strategy}` -- task selection strategy
+- `GET/POST /api/thinking {enabled, budget_tokens}` -- enable/disable thinking budget (MiniMax: budget controls whether thinking blocks appear in response)
+- `GET/POST /api/auto-scale {enabled}`; `GET /api/auto-scale/history` -- 429 events by hour and date
+- `GET/POST` `{enabled}` toggles: `/api/adaptive-flat`, `/api/model-policy`, `/api/event-bus` (GET also returns bus stats), `/api/worktrees` (`use_worktrees`), `/api/human-review-flag`
+- `GET /api/auto-replan` -- list projects with auto-replan enabled; `POST /api/auto-replan/<name> {enabled}` -- toggle it
+- `GET /api/xogot-projects`; `POST /api/xogot-projects/<name> {enabled}` -- the `xogot_projects` list
+- `GET/POST /api/webhook {url}` -- `completion_webhook_url`; `POST /api/webhook/test {url?}` sends a test payload
+- `GET /api/log-rotation`; `POST /api/log-rotation/run?project=` -- run rotation now; `GET /api/log-rotation/signals?project=` -- extracted `agent_signals` summary
 
-### Project Actions
-- `POST /api/projects/<name>/replan` -- immediately spawn a `project_plan` task for a project
+### Meta-agents
+Each of `gardener`, `librarian`, `cartographer`, `archaeologist`, `scheduler` and `meta-auditor` has `GET /api/<name>/status`, `POST /api/<name>/run` and `GET/POST /api/<name>/config`. Extras: `GET /api/gardener/knowledge`, `POST /api/librarian/autonomous-edits {enabled}`, `POST /api/archaeologist/investigate/<project> {stall_reason?}`. `GET/POST /api/meta-mode` reads and sets `meta_mode_enabled`. All operator only.
+
+### Metrics, analytics and telemetry
+- `GET /api/metrics` -- agent effectiveness metrics (cached); `GET /api/metrics/knowledge-files` -- every `AGENT_KNOWLEDGE.md` with its content
+- `GET /api/experiment/results` and `/api/experiment/source-tasks` -- pipeline A/B experiment aggregates from `experiment_metrics.jsonl`
+- `GET /api/analytics/overview|value-repair|cost|deaths|mechanisms|research-roi|economics?project=` and `/api/analytics/ship-candidates?managed=1`, `/api/analytics/plan-accuracy?plan_id=` -- dashboard Analytics panel (`swarm/analytics.py`)
+- `POST /api/telemetry` -- game telemetry ingest (open even in strict mode); `GET /api/telemetry/<game>/summary`, `/heatmap?scene=`, `/sessions?limit=`
 
 ### Dependencies & Integrity
-- `GET /api/dependencies` `/api/dependencies/dot` `/api/dependencies/ready` `/api/dependencies/execution-order`
-- `GET /api/dependencies/integrity` -- live integrity report (orphans, dep violations, state ownership)
-- `POST /api/dependencies/integrity` -- trigger integrity repair actions
+- `GET /api/dependencies` `/api/dependencies/dot` `/api/dependencies/svg` (`?project=&history_depth=&history_limit=`) `/api/dependencies/ready?project=` `/api/dependencies/execution-order` (`{levels}`)
+- `GET /api/dependencies/integrity?project=&include_history=` -- live integrity report (orphans, dep violations, state ownership)
+- `POST /api/dependencies/integrity?repair=true` -- run the repairs (same handler as GET; `repair` is a query parameter)
 - `GET /api/task-lookup/<task_id>` -- resolve task by partial ID or description match
+- `GET /api/task-history?project=&q=&status=completed|failed&limit=50` -- search task history
 - `POST /api/dependencies/bulk` -- apply N add/remove dep ops atomically; cycle-checks before each add; body: `{ops: [{action: "add"|"remove", task_id, dep_id}]}`; returns `{applied, skipped, errors}`
-- `GET /api/dependencies/subgraph?root=<id>&direction=upstream|downstream|both&depth=<n>` -- BFS from a task; returns reachable tasks and edges up to `depth` hops
-- `GET /api/dependencies/critical-path?project=<name>` -- longest pending chain (blocking bottleneck); returns ordered list of task IDs + total length
+- `GET /api/dependencies/subgraph?root=<id>&direction=upstream|downstream|both&depth=<n>&include_completed=` -- BFS from a task; returns reachable tasks and edges up to `depth` hops
+- `GET /api/dependencies/critical-path?project=<name>` -- longest pending chain (blocking bottleneck); returns `{project, length, path}` with `path` the ordered tasks
+- `GET /api/dependencies/playback-events?project=` and `/api/dependencies/dot-at?project=&at=<ISO>` -- graph history for the playback view (and the graph-to-gif skill)
 
 ## Known Test Failures
 
