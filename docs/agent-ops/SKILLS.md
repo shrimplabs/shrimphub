@@ -18,8 +18,8 @@ Creates and configures new projects for swarm work.
 **What it does:**
 - Guides project structure creation (Godot, Python, TypeScript)
 - Git initialization
-- Adds project to `config.json`
-- Registers with swarm API via `POST /api/rescan`
+- Creates new projects with `swarm_create_project` (`POST /api/create-project-tasks`)
+- Registers existing repos with `swarm_register_project` (`POST /api/projects` + `POST /api/managed-projects`)
 
 ---
 
@@ -73,7 +73,20 @@ Manages the swarm controller runtime.
 
 ---
 
-### 5. milestone (lives in shrimp-pi)
+### 5. swarm-delegate
+
+Delegates one task to a swarm agent and watches it run.
+
+**Location:** `docs/agent-ops/skills/swarm-delegate.md` (spec: `docs/agent-ops/swarm-delegate-skill-spec.md`)
+
+**Triggers:** "delegate this to the swarm", "/swarm-delegate"
+
+**What it does:**
+- Creates the task, waits for an agent to pick it up, polls its log and reports the result
+
+---
+
+### 6. milestone (lives in shrimp-pi)
 
 Runs a whole milestone from one agent session, with no controller running: a
 lead agent plans the work as a task graph and starts a sub-agent per task.
@@ -129,10 +142,13 @@ curl -X POST http://localhost:5001/api/tasks \
 # List
 curl http://localhost:5001/api/tasks
 
-# Update / reset failed task
-curl -X PUT http://localhost:5001/api/tasks/<id> \
+# Reset a failed task (clears attempts)
+curl -X POST http://localhost:5001/api/tasks/<id>/reset
+
+# Update fields (merge: only fields in the body change)
+curl -X PATCH http://localhost:5001/api/tasks/<id> \
   -H "Content-Type: application/json" \
-  -d '{"status": "pending"}'
+  -d '{"priority": 80}'
 
 # Delete
 curl -X DELETE http://localhost:5001/api/tasks/<id>
@@ -245,7 +261,7 @@ curl http://localhost:5001/api/dependencies/execution-order
 | Agent stuck | `POST /api/agents/<id>/kill`; logs in `data/agent_<id>.log` |
 | Quota exceeded | Lower `quota_limit_percent` via `/api/quota-limit` |
 | Wrong LLM key | Check `/api/providers`; update `.env` |
-| Project not found | Add to `managed_projects` in config.json; run `/api/rescan` |
+| Project not found | `POST /api/managed-projects {"managed_projects": ["<name>"], "merge": true}` (or `swarm_register_project`) |
 
 ---
 
@@ -255,6 +271,7 @@ curl http://localhost:5001/api/dependencies/execution-order
 docs/agent-ops/
 ├── SKILL.md
 ├── SKILLS.md
+├── swarm-delegate-skill-spec.md
 └── skills/
     ├── swarm-delegate.md
     ├── swarm-manager.md

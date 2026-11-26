@@ -162,10 +162,8 @@ curl -X PUT http://localhost:5001/api/tasks/<id> \
   -H "Content-Type: application/json" \
   -d '{"priority": 100}'
 
-# Reset a failed task
-curl -X PUT http://localhost:5001/api/tasks/<id> \
-  -H "Content-Type: application/json" \
-  -d '{"status": "pending"}'
+# Reset a failed task (back to pending, attempts cleared)
+curl -X POST http://localhost:5001/api/tasks/<id>/reset
 
 # Delete a task
 curl -X DELETE http://localhost:5001/api/tasks/<id>
@@ -174,8 +172,12 @@ curl -X DELETE http://localhost:5001/api/tasks/<id>
 ## Auto-Generated Tasks
 
 The swarm automatically creates:
-- **Refactor tasks** (priority 100) when any file exceeds `max_lines` (default 5000)
-- **Validation bug tasks** (priority 100) when a completed task causes Godot/Python errors
+- **Validation bug tasks** (priority 100, lower for a bug of a bug, floor 70) when a completed task causes Godot/Python errors
+- **QA tasks** (priority 75) on Godot projects after every 8 completions
+- **Research feeder tasks** in front of a task that has used up its attempts
+
+Files over `max_lines` (default 5000) lower the project's health score but do
+not create refactor tasks; plan those yourself.
 
 You don't need to create these manually.
 

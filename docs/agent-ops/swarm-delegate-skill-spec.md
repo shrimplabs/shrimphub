@@ -1,5 +1,7 @@
 # Swarm Delegate Skill — Spec
 
+> Planning spec. Built as `docs/agent-ops/skills/swarm-delegate.md` and `tools/swarm-code.py` (standard library only, no `requests`/`sseclient`); see those for current behaviour.
+
 ## Problem
 
 Delegating work to the swarm from a Claude Code session currently requires:
@@ -49,7 +51,7 @@ Extend the existing skill to handle project types cleanly:
 - Verify genesis node after creation
 
 **Python project:**
-- `swarm_create_project(type="python")` 
+- `swarm_create_project(project_type="python")` 
 - Scaffold task IS valid here (setup venv, install deps, create pyproject.toml)
 - Auto-validates with pytest after each task
 
@@ -59,7 +61,7 @@ Extend the existing skill to handle project types cleanly:
 - Agents use generic prompts — task description carries the language/framework
 
 **Expo/React Native:**
-- `swarm_create_project(type="expo")`
+- `swarm_create_project(project_type="expo")`
 - Scaffold task sets up Expo project structure
 
 **New: instant project mode** (no LLM planning step):

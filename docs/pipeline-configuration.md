@@ -46,28 +46,34 @@ If no override is set, these defaults apply:
 | everything else | `[]` (flat loop, no phases) |
 
 Defaults are based on pipeline probe research (batches 1–9, July–August 2026). Key results:
-- **Feature**: `plan→scout→diagnose→work` — the D-shape (`plan→scout→work`) hallucinated 2/2 without a diagnose phase; diagnose acts as a reality-check that prevents agents from assuming a feature is done. Batch-5 confirmed.
+- **Feature**: `diagnose→work` — the D-shape (`plan→scout→work`) hallucinated 2/2 without a diagnose phase; diagnose acts as a reality-check that prevents agents from assuming a feature is done. The v2 probe (4/4) showed diagnose alone is enough; plan and scout in front of it added calls without benefit.
 - **Bug**: `diagnose→work` — fastest safe shape for well-described bugs (109s vs 196s for scout→work). Plan is only needed for ambiguous/unclear bugs; adding plan *after* diagnose overwrites correct context and caused the only failure in batch-5 stress test.
-- **Refactor**: `plan→scout→work` — no probe data yet; diagnose likely adds latency without benefit for well-scoped refactors. Tentative pending a clean refactor batch.
+- **Refactor**: `plan→scout→work` — the v1 refactor probe (2026-08-04) went 2/2 against 1/2 for `plan→diagnose→work`; scout earns its place for large structural changes.
 
-See [pipeline-probe-findings-2026-07.md](experiment-designs/pipeline-probe-findings-2026-07.md) for the full data.
+See [pipeline-probe-findings-2026-07.md](pipeline-probe-findings-2026-07.md) for the full data.
 
 As of run-12, **adaptive flat** is the system-wide default for all tasks
-(`ADAPTIVE_FLAT = True` in `swarm/agent_runtime.py`). The phase-based
-defaults above apply when adaptive flat is explicitly disabled.
+(`adaptive_flat` defaults to `true`; `generate_task_script()` in
+`swarm_runner.py` reads it). The phase-based defaults above apply only when
+adaptive flat is off for the task (see below).
 
 ---
 
 ## Resolution priority
 
-When a task runs, the pipeline is resolved in this order (first match wins):
+When a task runs, adaptive flat is decided first. It is on when
+`adaptive_flat` is `true` (the default) and neither the task's
+`metadata.pipeline_mode` nor the project's `_pipeline_mode` is `"fixed"`,
+`"flat"` or `"phase"`. When it is on, phases are skipped entirely and none of
+the pipeline settings below apply.
 
-1. **Task metadata** — `pipeline` key set at task creation time (used for A/B experiments via clone)
+Otherwise the pipeline is resolved in this order (first match wins):
+
+1. **Task metadata** — `pipeline` key set at task creation time (used for A/B experiments via clone); an explicit `[]` means a flat loop
 2. **Per-project, per-task-type** — `project_pipelines.<project>.<task_type>` in `config.json`
 3. **Per-project wildcard** — `project_pipelines.<project>.*` in `config.json`
 4. **Global per-task-type** — `pipelines.<task_type>` in `config.json`
 5. **Built-in default** — the table above
-6. **Adaptive flat** — if `ADAPTIVE_FLAT=True` (the current default), phases are skipped entirely
 
 ---
 
@@ -103,7 +109,8 @@ Leave a key empty (`""`) to use the global `llm_provider` for that phase.
 
 ### Scout loop limits by task type
 
-Control how many loops the scout phase gets before handing off to work:
+Control how many loops the scout phase gets before handing off to work.
+Only used when `scout_provider` is set:
 
 ```json
 {
@@ -124,16 +131,17 @@ Configure the tool-based routing policy used in adaptive flat mode:
 ```json
 {
   "loop_model_routing": {
-    "enabled":   true,
-    "strong":    "minimax",
-    "fast":      "athena"
+    "enabled":         true,
+    "strong_provider": "minimax",
+    "fast_provider":   "athena"
   }
 }
 ```
 
-When a loop's prior tool calls were all read-only (`read_file`, `search_code`,
-etc.), the next call uses `fast`. When any write/commit/vision tool was called,
-it uses `strong`. If a tool type is unknown, defaults to `strong`.
+When a loop's tool calls were all read-only (`read_file`, `search_code`,
+etc.), the next call uses the fast provider. When any write/commit/vision tool
+was called, it uses the strong provider. If a tool type is unknown, defaults
+to strong. Full rules: [adaptive-flat.md](adaptive-flat.md).
 
 ---
 
@@ -176,13 +184,16 @@ Special keys (prefixed with `_`):
 |-----|-------------|
 | `_work_provider` | Provider for the work phase (overrides global `work_provider`) |
 | `_flat_provider` | Provider for flat-loop mode (no phases) |
-| `_pipeline_mode` | Set to `"adaptive_flat"` to enable adaptive flat for this project |
+| `_pipeline_mode` | `"fixed"`, `"flat"` or `"phase"` turns adaptive flat off for this project; `"adaptive_flat"` keeps it on |
 | `_phase_loop_limits` | Per-phase loop limit overrides (see below) |
 | `_loop_model_routing` | Adaptive flat routing config for this project |
 
 ### Per-project phase loop limits
 
-Limit how many loops each phase can run before being cut off:
+Limit how many loops each phase can run before being cut off. The first of
+these that is set wins: task `metadata.phase_loop_limits`, the project's
+`_phase_loop_limits`, global `phase_loop_limits_by_type.<task_type>`, then the
+built-in defaults (`art_pass` work 300, `refactor` work 200):
 
 ```json
 {
@@ -215,8 +226,7 @@ curl -X POST http://localhost:5001/api/tasks \
     "description": "Fix the collision bug",
     "metadata": {
       "pipeline":      ["scout", "work", "validate"],
-      "flat_provider": "athena",
-      "pipeline_mode": "adaptive_flat"
+      "pipeline_mode": "phase"
     }
   }'
 ```
@@ -226,7 +236,7 @@ Task-level metadata keys:
 | Key | Description |
 |-----|-------------|
 | `pipeline` | Explicit phase list, e.g. `["scout","work","validate"]`. Empty list `[]` = flat loop |
-| `pipeline_mode` | `"adaptive_flat"` to enable adaptive routing for this task |
+| `pipeline_mode` | `"fixed"`, `"flat"` or `"phase"` turns adaptive flat off for this task (needed for `pipeline` to take effect while `adaptive_flat` is on); `"adaptive_flat"` keeps it on |
 | `flat_provider` | Provider when running flat (no phases) |
 | `loop_model_routing` | Adaptive routing config merged with project/global routing |
 | `phase_loop_limits` | Per-phase loop limits for this task only |
@@ -239,7 +249,7 @@ Task-level metadata keys:
 |-----------|---------------------|
 | Bug, cause is clear | `["diagnose", "work", "validate"]` (default) |
 | Bug, cause is ambiguous | `["plan", "diagnose", "work", "validate"]` |
-| Feature (any size) | `["plan", "scout", "diagnose", "work", "validate"]` (default) — skipping diagnose causes hallucination |
+| Feature (any size) | `["diagnose", "work", "validate"]` (default) — skipping diagnose causes hallucination |
 | Refactor, scope is clear | `["plan", "scout", "work", "validate"]` (default) |
 | Polish | `["work", "validate"]` (default) |
 | Art pass | `["diagnose", "work", "validate"]` (default) — diagnose primes visual verification (v3c probe) |
@@ -273,20 +283,22 @@ The change takes effect for the next agent spawned — running agents are not af
 ## Disabling adaptive flat (reverting to phase-based)
 
 Adaptive flat is the current system default. To disable it globally and use
-explicit phase pipelines instead:
+the phase pipelines instead, set `"adaptive_flat": false` (or use the toggle
+above). Optional explicit pipelines then apply:
 
 ```json
 {
+  "adaptive_flat": false,
   "pipelines": {
     "bug":      ["diagnose", "work", "validate"],
-    "feature":  ["plan", "scout", "diagnose", "work", "validate"],
+    "feature":  ["diagnose", "work", "validate"],
     "refactor": ["plan", "scout", "work", "validate"]
   }
 }
 ```
 
-Setting explicit pipelines in `config.json` takes priority over the
-`ADAPTIVE_FLAT` default. You can also disable it for a single project:
+Explicit pipelines alone do not turn adaptive flat off. You can also disable
+it for a single project:
 
 ```json
 {
@@ -307,5 +319,5 @@ Setting explicit pipelines in `config.json` takes priority over the
 - [Adaptive Flat](adaptive-flat.md) — deep dive into how the interception mechanism works, routing decisions, stats, and known limitations
 - [Snapshots and Clones](snapshots-and-clones.md) — running pipeline A/B experiments across project clones
 - [task-pipeline-architecture.md](task-pipeline-architecture.md) — original design rationale for the phase model
-- `swarm_runner.py` lines 958–1030 — full resolution logic
+- `swarm_runner.py` `generate_task_script()` (around lines 1120–1270) — full resolution logic
 - `swarm/model_routing.py` — adaptive flat routing policy implementation

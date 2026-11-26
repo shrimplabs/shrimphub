@@ -37,7 +37,7 @@ Meta-agents           → all projects, read + create tasks
 
 **Outputs:**
 - New entries in `data/swarm_knowledge.jsonl` (JSONL, one pattern per line)
-- `data/SWARM_KNOWLEDGE.md` (auto-generated markdown view)
+- A markdown view of the store, rendered on demand by `gardener_knowledge.render_markdown()` (not written to disk; `data/SWARM_KNOWLEDGE.md` belongs to the unified chat's `write_swarm_memory` and is never written by the Gardener)
 - `data/GARDENER_REPORT.md` (human-readable run summary)
 - Fix tasks created on affected projects
 
@@ -63,7 +63,7 @@ Meta-agents           → all projects, read + create tasks
 - `GET /api/gardener/status` — enabled, last_run_ts, knowledge_count, last_report
 - `POST /api/gardener/run` — trigger immediately
 - `GET /api/gardener/knowledge` — all knowledge entries
-- `GET|POST /api/gardener/config` — enabled, schedule, max_tasks_per_run, skip_projects
+- `GET|POST /api/gardener/config` — `gardener_enabled`, `gardener_schedule` (seconds, default 21600, minimum 300), `gardener_max_tasks_per_run`, `gardener_skip_projects`
 
 ---
 
@@ -78,7 +78,7 @@ Meta-agents           → all projects, read + create tasks
 **Trigger:** After every N task completions (suggested: 50), or weekly.
 
 **Inputs:**
-- `data/task-history.jsonl` — completed and failed task records
+- The tasks table (`swarm.db`) — completed and failed task records; `data/task-history.jsonl` only holds older records and is no longer written
 - `data/agent-history.jsonl` — agent metadata including exit reason and failure context
 - `prompts/*.yaml` — current prompt contents
 - `data/swarm_knowledge.jsonl` — known cross-project patterns (informs what to look for)
@@ -129,7 +129,7 @@ Meta-agents           → all projects, read + create tasks
 - No successful task completion in > 72 hours
 - All tasks failed or cancelled, queue empty
 - Stuck in a recovery chain with > 5 failed attempts
-- Manually requested via `POST /api/archaeologist/investigate/<project>`
+- Manually requested via `POST /api/archaeologist/investigate/<project>` (or `POST /api/archaeologist/run` to run the stall scan now)
 
 **Inputs:**
 - `git log` of the project (last 30 commits)
@@ -217,7 +217,9 @@ after next 6 completions. No known issues.
 
 ## Meta-Auditor — Systemic Code Quality
 
-**Status:** Implemented (`swarm/api_meta_auditor.py`, `prompts/meta_auditor.yaml`)
+**Status:** Implemented (`swarm/api_meta_auditor.py`, `prompts/auditor.yaml`; task type `meta_auditor`)
+
+**API:** `GET /api/meta-auditor/status`, `POST /api/meta-auditor/run`, `GET|POST /api/meta-auditor/config`
 
 **Role:** The existing `audit` task type runs on-demand for a single project. The meta-Auditor looks *across* all projects for systemic issues — structural problems that affect many projects because they share a common origin, template, or pattern.
 
@@ -254,9 +256,11 @@ after next 6 completions. No known issues.
 
 ## Scheduler — Periodic Task Creation
 
-**Status:** Implemented (`swarm/api_scheduler.py`)
+**Status:** Implemented (`swarm/api_scheduler.py`, `prompts/scheduler.yaml`; task type `meta_scheduler`)
 
-**Role:** Creates tasks for projects on a configured time-based schedule. Distinct from the orchestrator's slot-filling logic — the Scheduler fires specific task types at specific intervals regardless of queue depth.
+**API:** `GET /api/scheduler/status`, `POST /api/scheduler/run`, `GET|POST /api/scheduler/config`
+
+**Role:** Every interval, creates one `meta_scheduler` task on `swarm-controller` whose agent reviews load and adjusts scheduling. Distinct from the orchestrator's slot-filling logic — the Scheduler fires specific task types at specific intervals regardless of queue depth.
 
 **The problem it solves:** The current system fills slots naively (least-recently-worked project gets the next agent). It doesn't know that running 20 feature agents and 5 QA agents simultaneously causes rate limit pressure, or that a project with a demo tomorrow should get priority, or that 3am is a good time to run expensive research tasks.
 
@@ -317,15 +321,15 @@ All meta-agents require `meta_mode_enabled: true` in `config.json` as a master g
 
 All meta-agents share:
 
-- **Prompt location:** `prompts/<agent_name>.yaml`
+- **Prompt location:** `prompts/<agent_name>.yaml` (the meta-auditor uses `prompts/auditor.yaml`); the task type is mapped to its prompt in `agent_runtime.py`
 - **API module:** `swarm/api_<agent_name>.py` (registered in `api.py`)
-- **Report output:** `data/<AGENT_NAME>_REPORT.md`
+- **Report output:** usually `data/<AGENT_NAME>_REPORT.md` (exceptions: Cartographer `data/PROJECT_MAP.md`, Meta-auditor `data/AUDIT_REPORT.md`, Scheduler `data/SCHEDULER_LOG.md`, Archaeologist `ARCHAEOLOGY_REPORT.md` in the stalled project's root)
 - **Config pattern:** `<agent_name>_enabled`, `<agent_name>_interval_*`, persisted to `config.json`
-- **Task creation:** Always chained to project head via `chain_to_project_head()`
-- **Scheduling:** `threading.Timer` with auto-reschedule, started in `register_routes()`
-- **Task type:** Agent's own name (e.g. `type: "gardener"`) so the prompt loader finds the right YAML
+- **Task creation:** the meta-agent's own task is created on the `swarm-controller` project, chained to its head via `swarm.task_chains.chain_to_project_head()`
+- **Scheduling:** Gardener, Cartographer, Meta-auditor and Scheduler use a `threading.Timer` with auto-reschedule, started in `register_routes()`; the Librarian fires on completion count. The orchestrator also has idle triggers (`_fire_idle_gardener`, `_fire_idle_librarian`, `_fire_weekly_auditor`, `_fire_idle_scheduler`, `_fire_idle_archaeologist`), all skipped unless `META_MODE_ENABLED`
+- **Task type:** Agent's own name (e.g. `type: "gardener"`), except `meta_auditor` and `meta_scheduler`
 
-The `api.py` registration block for each meta-agent follows the same pattern as the Gardener:
+The `api.py` registration block for each meta-agent follows the same pattern as the Gardener (the meta-auditor's `register_routes` takes no `data_dir`):
 ```python
 from swarm.api_<name> import register_routes as _reg_<name>
 _reg_<name>(app, config, data_dir, config_file=config_file, _config_write_lock=_config_write_lock)

@@ -18,7 +18,7 @@ Check what is ready (all dependencies met, status=pending):
 !`curl -s "http://localhost:5001/api/dependencies/ready" 2>/dev/null | python3 -c "
 import json, sys
 data = json.load(sys.stdin)
-tasks = data if isinstance(data, list) else data.get('tasks', data.get('ready', []))
+tasks = data.get('ready', [])
 if not tasks:
     print('No ready tasks.')
 else:
@@ -26,14 +26,14 @@ else:
         print(f\"  {t['id']:<42} {t.get('project','?'):20} {t.get('type','?'):10} {t.get('description','')[:55]}\")
 " 2>/dev/null || echo "  (swarm not responding)"`
 
-If the user specified a project, filter to that project. If they specified a task ID, use that directly. Otherwise pick the highest-priority task (lowest numeric priority value = most urgent) that fits your capabilities — prefer `bug`, `feature`, `refactor` over `qa` or `harness_qa` (vision tasks need a running game).
+If the user specified a project, filter to that project. If they specified a task ID, use that directly. Otherwise pick the highest-priority task (highest numeric priority value = most urgent: 100 critical, 80 bug, 50 feature) that fits your capabilities — prefer `bug`, `feature`, `refactor` over `qa` or `harness_qa` (vision tasks need a running game).
 
 ## Step 2 — Read the full task description
 
 Before claiming, fetch the full task to understand exactly what is required:
 
 ```bash
-curl -s "http://localhost:5001/api/tasks/<TASK_ID>" | python3 -c "import json,sys; t=json.load(sys.stdin); t=t.get('task',t); print(t['description'])"
+curl -s "http://localhost:5001/api/tasks/<TASK_ID>" | python3 -c "import json,sys; t=json.load(sys.stdin)['task']; print(t['description'])"
 ```
 
 Also check what the project repo looks like:
@@ -45,13 +45,21 @@ If the task description is unclear or requires information you don't have, ask t
 
 ## Step 3 — Claim the task
 
-Mark it `in_progress` so no swarm agent races you for it:
+Mark it `in_progress`:
 
 ```bash
 curl -s -X PATCH "http://localhost:5001/api/tasks/<TASK_ID>" \
   -H "Content-Type: application/json" \
   -d '{"status": "in_progress", "agent_id": "claude-code-interactive"}'
 ```
+
+This claim does not hold on its own while the controller runs: each monitor
+cycle (`check_agent_status` → `reconcile_agent_runtime_state`) resets an
+`in_progress` task with no live swarm agent back to `pending`, and an agent may
+then pick it up. To keep agents off it, turn auto mode off
+(`POST /api/auto-mode {"enabled": false}`) or add the project to
+`paused_projects` for the duration (`GET /api/managed-projects` first: a POST
+with `paused_projects` replaces the whole list).
 
 ## Step 4 — Do the work
 
@@ -65,18 +73,18 @@ Key rules (same as background agents follow):
 
 ## Step 5 — Mark complete (or fail)
 
-On success:
-```bash
-curl -s -X PATCH "http://localhost:5001/api/tasks/<TASK_ID>" \
-  -H "Content-Type: application/json" \
-  -d '{"status": "completed", "agent_id": null, "metadata": {"note": "<brief summary of what you did>"}}'
-```
+A `metadata` field in a PATCH replaces the task's whole metadata, so merge
+into the existing dict rather than sending only your key:
 
-On failure (something blocked you):
 ```bash
-curl -s -X PATCH "http://localhost:5001/api/tasks/<TASK_ID>" \
-  -H "Content-Type: application/json" \
-  -d '{"status": "failed", "agent_id": null, "metadata": {"last_failure": "<what blocked you and why"}}'
+python3 - <<'PY'
+import requests
+url = "http://localhost:5001/api/tasks/<TASK_ID>"
+meta = requests.get(url).json()["task"].get("metadata") or {}
+meta["note"] = "<brief summary of what you did>"
+# On failure instead: meta["last_failure"] = "<what blocked you and why>"
+requests.patch(url, json={"status": "completed", "agent_id": None, "metadata": meta})  # or "failed"
+PY
 ```
 
 Then tell the user what happened and what the blocker is.

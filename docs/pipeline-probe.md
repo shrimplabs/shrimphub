@@ -30,13 +30,14 @@ python3 tools/pipeline-probe.py \
   --pipeline "scout" \
   --type research
 
-# Test a local LLM (Athena) on the full pipeline
+# Test a local OpenAI-compatible server on the full pipeline
 python3 tools/pipeline-probe.py \
   --task "fix the jump feel" \
   --dir ~/workspace/my-game \
   --pipeline "plan → scout → work" \
-  --provider athena \
-  --model laguna-q5ks-ctx256k-noop
+  --provider local \
+  --base-url http://localhost:10098/v1 \
+  --model your-local-model
 
 # See the model's reasoning between tool calls
 python3 tools/pipeline-probe.py \
@@ -57,10 +58,18 @@ python3 tools/pipeline-probe.py --task "..." --dir ... --dry-run
 | `--dir` | `.` | Project directory |
 | `--type` | `feature` | Task type (`feature`, `bug`, `research`, `refactor`, etc.) |
 | `--pipeline` | `plan → scout → work` | Phases to run (any subset, any order) |
-| `--provider` | `minimax` | LLM provider (`minimax`, `athena`, `claude`, `openrouter`, etc.) |
+| `--provider` | `$LLM_PROVIDER`, else `minimax` | A built-in provider from `swarm/provider_utils.py` (`minimax`, `claude`, `openrouter`, `kimi`, `local`) |
 | `--model` | provider default | Override model name |
+| `--base-url` | provider default | Override the provider's base URL |
+| `--scout-provider` | same as `--provider` | Provider for the scout/diagnose phases only |
+| `--phase-loop-limits` | none | JSON dict of per-phase loop limits, e.g. `'{"work":300}'` |
+| `--phase-config` | none | JSON file with extra phase config (e.g. `diagnose_system_prompt`) |
+| `--json-out` | none | Write a structured JSON summary to this path |
 | `--verbose` | off | Print model reasoning prose between tool calls |
 | `--dry-run` | off | Print config and exit |
+
+`tools/probe-batch.py <spec.json> [--parallel N] [--out PATH] [--dry-run]`
+runs many probes from one spec file.
 
 ## What the output means
 
@@ -92,13 +101,15 @@ Running with `--verbose` lets you see the model's decision-making between tool c
 ## Known limitations
 
 - No git worktree: writes go directly to the project directory. Only run work phase on a project you're OK modifying, or on a throwaway copy.
-- Provider configs come from `.env` in the swarm-controller root. Athena needs no key.
+- API keys come from `.env` in the swarm-controller root. Provider configs are the built-ins only; `config.json` is not read.
 - The scout's `search_code` now correctly scopes to the project path (via `PROJECT_PATH_OVERRIDE`). Older probes before this fix would pick up hits from the swarm-controller codebase itself.
 - Plan phase requires the LLM to output structured JSON. Some small models fail this and need prompt tuning.
 
 ## Adding a new provider
 
-Add it to `LLM_PROVIDERS` in the harness, or configure it in `config.json` and the probe will pick it up via the standard provider resolution path:
+For a one-off, point a built-in at it with `--provider local --base-url ... --model ...`.
+To keep one, add it to `_providers` in the harness (the probe does not read
+`config.json`):
 
 ```python
 # In pipeline-probe.py

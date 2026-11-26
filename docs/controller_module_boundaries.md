@@ -56,7 +56,8 @@ This document records the intended post-hardening module layout for controller i
   - integrity panel rendering
   - repair action wiring
 - [`dashboard.js`](../dashboard.js)
-  - dashboard bootstrap and shared UI glue
+  - dashboard bootstrap (a short script that runs after the modules load)
+  - shared UI code lives in `dashboard-core.js` and the other `dashboard-*.js` modules
   - should delegate dependency/integrity concerns to `dashboard_deps_integrity.js`
 
 ## Where New Mutation Paths Must Hook In
@@ -88,7 +89,7 @@ unless the write is going through one of the modules above or there is a documen
 - [`swarm/agent_lifecycle.py`](../swarm/agent_lifecycle.py) remains large because orchestration and task-transition behavior are still co-located.
   - Keep reconciliation helpers out of it unless they truly depend on lifecycle internals.
 - [`dashboard.js`](../dashboard.js) still owns general dashboard bootstrap.
-  - Future dependency graph or integrity UX work should go in [`dashboard_deps_integrity.js`](../dashboard_deps_integrity.js), not back into the monolith.
+  - The old monolith is split into `dashboard-*.js` modules. Future dependency graph or integrity UX work should go in [`dashboard_deps_integrity.js`](../dashboard_deps_integrity.js).
 
 ## Practical Rule Of Thumb
 

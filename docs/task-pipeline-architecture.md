@@ -1,5 +1,7 @@
 # Task Pipeline Architecture
 
+> Design document (2026-06). Implemented phases today are `plan`, `scout`, `diagnose`, `synthesize`, `work`, `validate`, `art` and `create_tasks` (`swarm/phases/`, registered in `swarm/pipeline.py`); there is no review or compact phase, and adaptive flat (no phases) is the default. Current behaviour: [pipeline-configuration.md](pipeline-configuration.md), [adaptive-flat.md](adaptive-flat.md).
+
 ## Overview
 
 The swarm orchestrates tasks across projects. This document describes the architecture

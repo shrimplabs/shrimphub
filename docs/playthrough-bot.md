@@ -55,8 +55,10 @@ project's own `tests/playthrough_bot.py`.
    - `MILESTONES` — ordered ladder of completion predicates (recommended)
    - optionally `is_complete(state) -> bool` for simple single-screen games
 4. The task is only marked `completed` after the agent actually runs the bot
-   and the kit emits `✓ PASSED:` in stdout — bare `TASK_COMPLETE` without a
-   real bot invocation is rejected
+   through `run_command`, the kit prints `✓ PASSED:`, and its
+   `PLAYTHROUGH_RESULT:` receipt has `status=success`, `outcome=complete`,
+   `progress.completed=true` and non-empty `progress.agency_evidence` — bare
+   `TASK_COMPLETE` without a real bot invocation is rejected
 
 ---
 
@@ -85,23 +87,31 @@ def decide(state, a11y, history):
     for node in tree:
         if node.get("visible") and any(w in node.get("label","") for w in ("Play","Start")):
             x, y = node["bounds"][0] + node["bounds"][2]//2, node["bounds"][1] + node["bounds"][3]//2
-            return Action.click(x, y, wait=0.5)
+            return Action(kind="click", x=x, y=y)
 
-    return Action.wait(0.2)
+    return Action(kind="wait", seconds=0.2)
 
 if __name__ == "__main__":
-    run_bot_cli(decide, milestones=MILESTONES, project_name="my-game")
+    run_bot_cli(decide, milestones=MILESTONES)
 ```
 
 ### Action types
 
+`Action` is a dataclass; `kind` picks what it does. The common ones:
+
 | Action | Description |
 |--------|-------------|
-| `Action.click(x, y, wait=0.3)` | Real coordinate click via `Input.parse_input_event` |
-| `Action.click_label(label, wait=0.3)` | Click by `qa_label` or node label (resolves coords via a11y tree) |
-| `Action.key(scancode, wait=0.2)` | Inject a keypress |
-| `Action.wait(seconds)` | No-op pause |
-| `Action.seconds` | All `wait` values are in game-seconds; divided by `--time-scale` |
+| `Action(kind="click", x=.., y=..)` | Real coordinate click via `Input.parse_input_event` |
+| `Action(kind="click_label", label="start")` | Click by `qa_label` or node label (resolves coords via a11y tree) |
+| `Action(kind="key", key="space", duration=0.2)` | Inject a keypress |
+| `Action(kind="key_combo", keys=["a", "space"])` | Several keys together |
+| `Action(kind="hold", action="move_right", duration=0.5)` | Hold an input action |
+| `Action(kind="wait", seconds=..)` | Pause |
+| `Action(kind="noop")` | Do nothing this tick |
+
+Also: `right_click`, `drag`, `type_text`, `persistent_press`,
+`persistent_release`. `seconds` is in game-seconds; the kit divides it by
+`--time-scale` before sleeping.
 
 ### Milestone ladder
 
@@ -119,30 +129,43 @@ sufficient instead of a ladder.
 ## Running a bot manually
 
 ```bash
-# From the game project directory
-python3 tests/playthrough_bot.py --project my-game
+# From the game project directory (the kit launches the game)
+python3 tests/playthrough_bot.py --project-path .
 
 # Fast-forward at 4× game speed
-python3 tests/playthrough_bot.py --project my-game --time-scale 4
+python3 tests/playthrough_bot.py --project-path . --time-scale 4
 
-# Limit run to 300 game-seconds before declaring stuck
-python3 tests/playthrough_bot.py --project my-game --timeout 300
+# Give up after 600 wall-clock seconds (default 300)
+python3 tests/playthrough_bot.py --project-path . --timeout 600
+
+# Attach to a game that is already running on a given port
+python3 tests/playthrough_bot.py --no-launch --port 11009
 ```
+
+Other flags: `--max-ticks` (default 2000), `--stuck-window`,
+`--milestone-stuck-seconds`, `--out-dir` (default `/tmp/playthrough_bot`),
+`--record` (MP4, needs ffmpeg).
 
 Exit codes: `0` = passed (all milestones reached), `1` = failed or stuck.
 
-The kit writes two output files on every run:
-- `data/playthrough_receipt_<project>.json` — outcome, milestones reached,
-  tick count, time-scale, furthest milestone, failure context
-- `data/playthrough_trace_<project>.json` — full tick-by-tick state log
+Output:
+- a `PLAYTHROUGH_RESULT: {...}` line on stdout — the receipt: status,
+  outcome, reason, time-scale, progress, furthest milestone, milestones fired
+- `<out-dir>/playthrough_trace.jsonl` — tick-by-tick state log
+- on failure, `<out-dir>/failure_context.json` (and `failure_screenshot.png`)
+
+For `playthrough_bot` tasks the controller copies the trace and receipt to
+`data/playthrough_artifacts/<task>/<agent>/` when the agent finishes.
 
 ---
 
 ## Stuck detection
 
-The kit tracks game-time between milestone advances. If no milestone fires
-within `stuck_timeout` game-seconds (default: 30s), the run is aborted with
-`outcome=stuck` and a `failure_context.json` containing the last 50 ticks.
+In milestone mode the kit tracks game-time between milestone advances. If no
+milestone fires within `--milestone-stuck-seconds` game-seconds (default 60),
+the run is aborted as stuck. Without milestones it fingerprints the state
+instead: `--stuck-window` ticks (default 30) with no state change is stuck.
+Either way it writes `failure_context.json` with the last 50 ticks.
 
 This fires on both real stuck states (bot is looping on the same action) and
 bugs (game froze, transition never completed, state never updated).
@@ -152,7 +175,7 @@ bugs (game froze, transition never completed, state never updated).
 ## Wiring into closure
 
 Once a bot reliably completes a full playthrough, wire it into the project's
-closure spec as a `smoke_check` / `critical_flows` entry. The existing
+closure spec as a `smoke_checks` / `critical_flows` entry. The existing
 `type: "command"` dispatch in `swarm/closure/verification.py` already handles
 bot exit codes — no changes to closure core needed.
 
@@ -161,7 +184,7 @@ bot exit codes — no changes to closure core needed.
 {
     "id": "playthrough_complete",
     "type": "command",
-    "command": "python3 tests/playthrough_bot.py --project my-game --time-scale 4",
+    "command": "python3 tests/playthrough_bot.py --project-path . --time-scale 4",
     "description": "Bot completes full game without getting stuck",
 }
 ```
@@ -176,11 +199,12 @@ milestones reached, not just an early GAME_OVER).
 | Field | Value |
 |-------|-------|
 | Task type | `playthrough_bot` |
-| Priority | 50 (standard) |
+| Priority | 70 when auto-spawned |
 | Prompt | `prompts/playthrough_bot.yaml` |
-| Escalation | `on_exhaust: "cancel"` (no research feeder) |
-| Completion guard | Requires `✓ PASSED:` in a real `run_command` invocation |
-| Auto-scheduled | After QA cycle completes (if `playthrough_bot` task type is in the project pipeline) |
+| Escalation | `on_exhaust: "research"` (research feeder, like bug/feature) |
+| Completion guard | Requires `✓ PASSED:` and a complete receipt from a real `run_command` invocation |
+| Auto-scheduled | With `playthrough_auto_enabled: true` (default off): after a QA task (`qa`, `harness_qa`, `hybrid_qa`, `scenario_qa`) completes on a game project with no playthrough bot task pending (`swarm/agent_auto_tasks.py::auto_spawn_playthrough_task`) |
+| Balance check | A bot chain that stops improving gets a `balance-check-*` task (`swarm/balance_check.py`; see CLAUDE.md) |
 
 ---
 
@@ -200,10 +224,12 @@ milestones reached, not just an early GAME_OVER).
 ## Key files
 
 ```
-swarm/tools/playthrough_kit.py           Shared scaffold (841 lines)
+swarm/tools/playthrough_kit.py           Shared scaffold (~920 lines)
 prompts/playthrough_bot.yaml             Agent prompt
 swarm/agent_runtime.py                   TASK_TYPE dispatch (grep PLAYTHROUGH_BOT)
 swarm/agent_recovery.py                  Escalation policy
+swarm/agent_auto_tasks.py                Auto-spawn after QA
+swarm/agent_finish.py                    Receipt check and artifact capture
 templates/godot/check_scripts.gd         Connection-binding validator (Part 1)
 docs/playthrough-bot-design-plan.md      Original implementation design
 docs/handoff-playthrough-bot-2026-07-05.md  Post-build handoff and open items

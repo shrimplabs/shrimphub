@@ -32,6 +32,8 @@ If any of the following are unclear from the user's message, ask before proceedi
 
 For **general programming** (Go, C#, Swift, etc.): use `type="python"` as the closest match and put language/framework context in every task description. Agents use generic prompts — the task description carries the language.
 
+`swarm_create_project` itself knows three scaffolds: `godot`, `python` and `unreal` (see `docs/unreal.md`). Any other `project_type` (`typescript`, `rust`, `expo`, ...) gets the `python` scaffold; post-task validation still picks the checker from the files in the repo (`tsconfig.json` → `tsc`, `Cargo.toml` → `cargo check`), which is why those types need a scaffold task.
+
 ## Step 2 — Check current state
 
 !`curl -s http://localhost:5001/api/health 2>/dev/null | python3 -c "import json,sys; h=json.load(sys.stdin); print('Swarm:', 'OK lag=' + str(h.get('monitor_lag_seconds','?')) + 's' if h.get('monitor_alive') else 'DOWN')" 2>/dev/null || echo "Swarm: not responding — start with: .venv/bin/python swarm_runner.py api"`
@@ -50,7 +52,7 @@ Check auto mode:
 
 **This is the only correct path for a new project.** `swarm_create_project` atomically:
 1. Runs `git init` and creates the repo on disk at `$WORKSPACE/project-name/`
-2. Creates and pushes to a Gitea remote
+2. Creates and pushes to a Gitea remote, only when `disable_remote_repo` is `false` and the `gitea_*` config keys are set (off by default: the repo stays local)
 3. For Godot: installs GUT, state_server.gd, check_scripts.gd, project.godot, main.tscn
 4. Seeds all tasks with correct dep wiring
 5. Registers the project in managed_projects
@@ -58,7 +60,7 @@ Check auto mode:
 ```
 swarm_create_project(
   name="project-name",
-  type="godot",   # or "python", "typescript", "rust", "expo"
+  project_type="godot",   # or "python", "unreal"; anything else gets the python scaffold
   overview="One paragraph describing the project goal and target audience.",
   tasks=[
     {"type": "feature", "description": "...", "priority": 50},
@@ -86,11 +88,10 @@ Then verify the repo exists before creating tasks:
 ls $WORKSPACE/project-name/.git  # must exist
 ```
 
-For Godot: also run the wizard bootstrap to install state_server.gd, check_scripts.gd, GUT, etc.:
-```bash
-curl -s -X POST http://localhost:5001/api/wizard/create \
-  -H "Content-Type: application/json" \
-  -d '{"project": "project-name", "bootstrap_only": true}'
+For Godot: also install the swarm harness (StateServer + TestHarness autoloads, GUT, check_scripts.gd, example tests). It never touches the game's own scenes or scripts:
+```
+swarm_bootstrap_project(name="project-name")
+# or: curl -s -X POST http://localhost:5001/api/projects/project-name/bootstrap -H "Content-Type: application/json" -d '{}'
 ```
 
 Then create tasks (Step 4).
@@ -219,27 +220,20 @@ print('managed:', p.get('managed'))
 
 If `head_task_id` is null, force reconcile:
 ```bash
-curl -s -X POST http://localhost:5001/api/dependencies/integrity \
-  -H "Content-Type: application/json" \
-  -d '{"action": "reconcile_heads"}'
+curl -s -X POST http://localhost:5001/api/projects/project-name/reconcile-head
 ```
 
 ---
 
 ## Step 6 — Add to managed_projects
 
-`swarm_create_project` handles this automatically. For `swarm_register_project`, verify and add manually:
+`swarm_create_project` and `swarm_register_project(managed=True)` handle this automatically. To add a project by hand (`merge: true` adds without unmanaging the rest):
 
 ```python
-import requests, json
-d = requests.get("http://localhost:5001/api/managed-projects").json()
-current = d.get("managed_projects", [])
-if "project-name" not in current:
-    current.append("project-name")
-    resp = requests.post("http://localhost:5001/api/managed-projects", json={"managed_projects": current})
-    print("Updated:", resp.json())
-else:
-    print("Already managed")
+import requests
+resp = requests.post("http://localhost:5001/api/managed-projects",
+                     json={"managed_projects": ["project-name"], "merge": True})
+print("Updated:", resp.json())
 ```
 
 ---
@@ -296,19 +290,14 @@ When in doubt: if a senior dev could finish it in a day, do it in Claude Code.
 
 ```python
 import requests
-d = requests.get("http://localhost:5001/api/managed-projects").json()
-current = d.get("managed_projects", [])
-if "project-name" not in current:
-    current.append("project-name")
-    requests.post("http://localhost:5001/api/managed-projects", json={"managed_projects": current})
-    print("Added to managed projects")
+requests.post("http://localhost:5001/api/managed-projects",
+              json={"managed_projects": ["project-name"], "merge": True})
+print("Added to managed projects")
 ```
 
 **Also verify head_task_id is set** — if null, trigger reconcile:
 ```bash
-curl -s -X POST http://localhost:5001/api/dependencies/integrity \
-  -H "Content-Type: application/json" \
-  -d '{"action": "reconcile_heads"}'
+curl -s -X POST http://localhost:5001/api/projects/project-name/reconcile-head
 ```
 
 ---
@@ -319,7 +308,7 @@ curl -s -X POST http://localhost:5001/api/dependencies/integrity \
 - **Never delete the batch root task** — breaks all downstream deps
 - **Never hardcode task IDs in depends_on** — use integer indices, always
 - **Never mix curl shell vars and JSON** — use Python requests
-- **Never use `POST /api/projects/{name}/head`** — that endpoint does not exist
+- **Never use `POST /api/projects/{name}/head`** — that endpoint does not exist; use `POST /api/projects/{name}/reconcile-head`
 - **Never manually create a genesis task** — `ensure_project_head` handles it; manual ones break chains
 - **Check agents aren't already running** before resetting statuses: `curl -s http://localhost:5001/api/agents`
 - **Don't run task creation in background shell** — python3 commands get backgrounded and duplicates sneak through; use curl with inline python3 -c or run synchronously

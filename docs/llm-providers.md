@@ -13,7 +13,7 @@ rate-limits.
 |------|--------|---------|---------------|-------|
 | `minimax` | `anthropic` | `MINIMAX_API_KEY` | MiniMax-M3.1-Flash | Subscription; 200k context; default provider |
 | `claude` | `anthropic_native` | `ANTHROPIC_API_KEY` | claude-sonnet-4-6 | Pay-per-token; native caching |
-| `openrouter` | `openai` | `OPENROUTER_API_KEY` | claude-3.5-sonnet | Routes to many backends |
+| `openrouter` | `openai` | `OPENROUTER_API_KEY` | anthropic/claude-3.5-sonnet | Routes to many backends |
 | `kimi` | `anthropic` | `KIMI_API_KEY` | k2p5 | Subscription; Anthropic-compatible wire format |
 | `local` | `openai` | _(none)_ | your-local-model | Template for self-hosted servers |
 
@@ -67,7 +67,7 @@ curl -X POST http://localhost:5001/api/provider \
 
 ```bash
 curl http://localhost:5001/api/provider
-# → {"provider": "claude", "model": "claude-sonnet-4-6", "api_key_set": true}
+# → {"provider": "claude", "model": "claude-sonnet-4-6"}
 ```
 
 ---
@@ -144,7 +144,7 @@ survives a restart.
 | `format` | yes | Wire format: `anthropic`, `anthropic_native`, or `openai` |
 | `api_key_env` | yes* | Environment variable name that holds the API key |
 | `api_key` | alt | Inline API key (stored in env; use `api_key_env` for prod) |
-| `max_tokens` | no | Max output tokens (default 8096) |
+| `max_tokens` | no | Max output tokens (default 8096 for a provider registered through the API) |
 | `context_window` | no | Context window size in tokens (informational) |
 | `thinking_budget` | no | Extended thinking token budget (MiniMax-specific; 0 = off) |
 
@@ -173,8 +173,11 @@ A phase with an empty or missing provider key falls back to `llm_provider`.
 
 ## Fallback providers
 
-When a provider returns a rate-limit error (429), the swarm can automatically
-retry with the next available provider in the fallback list.
+`fallback_providers` is the list `rotate_provider()` picks from when an agent
+has to stop using its provider.
+
+The default `fallback_providers` is empty, so none of the rotation below happens
+unless you set it.
 
 ```json
 {
@@ -182,16 +185,23 @@ retry with the next available provider in the fallback list.
 }
 ```
 
-Resolution:
-1. Primary provider 429s
-2. `rotate_provider()` picks the first entry in `fallback_providers` that:
-   - Is not the rate-limited provider
-   - Has its API key set in the environment
-3. The task retries with the new provider
-4. On recovery the primary is not automatically restored — it stays on the
-   fallback until the server restarts or the provider is manually changed
+When an agent switches (`swarm/llm_utils.py`):
+- A loopback provider (for example a local router) refuses connections twice
+  in a row: the agent calls the fallback directly for that request.
+- A provider keeps answering with empty replies (`[LLM] PROVIDER_FAULT`): the
+  agent uses the fallback for the rest of its run.
 
-The currently rate-limited provider is tracked in-memory per monitor cycle.
+`rotate_provider()` takes the first entry in `fallback_providers` that is not
+the failing provider and is a known provider, preferring one whose
+`api_key_env` is set in the environment. The switch is per agent; the
+configured `llm_provider` does not change.
+
+A 429 alone does not switch providers. The agent retries with backoff
+(7 attempts); when those are used up it writes a `rate_limited_<provider>.flag`
+file and the monitor pauses spawning for a cooldown (unless `auto_scale` is on,
+which reacts to 429 pressure instead).
+
+`POST /api/provider` moves the new primary to the front of the fallback list.
 `fallback_providers` acts as a priority list — put your most capable providers
 first.
 
@@ -246,8 +256,12 @@ fall back to a local self-hosted server instead of stopping:
 }
 ```
 
-When the quota check fires, the monitor switches `LLM_PROVIDER` to `"local"`
-for subsequent spawns until quota recovers.
+When the quota check fires, the monitor switches new spawns to the first
+entry in `fallback_providers` whose `llm_providers.<name>.base_url` starts with
+`http://localhost` or `http://127.`, so the local provider must be in that
+list (for example `"fallback_providers": ["local"]`). It switches back to the
+previous `llm_provider` when quota recovers. With no such entry the swarm
+suspends as in [quota auto-pause](#quota-auto-pause).
 
 ---
 
@@ -380,22 +394,28 @@ answering). Enable it per task type:
 
 ```json
 {
-  "thinking_task_types": ["bug", "qa"],
-  "thinking_budget":     10000
+  "thinking_task_types":  ["bug", "qa"],
+  "thinking_task_budget": 10000
 }
 ```
 
-`thinking_budget` is in tokens. Set to `0` to disable. High budgets
+Tasks whose type is listed get `thinking_task_budget` (default 10000) on the
+active provider. Separately, `thinking_enabled` + `thinking_budget` set a
+budget on the active provider for every task; `POST /api/thinking` writes
+those two keys and `thinking_task_types`.
+
+Budgets are in tokens. `0` disables. High budgets
 significantly increase output token usage and worsen rate limits — start at
 5000 and measure before raising.
 
 Toggle live:
 
 ```bash
-# Enable
+# Enable (if thinking_task_types is empty, it is filled with the main
+# coding, QA, plan and research types)
 curl -X POST http://localhost:5001/api/thinking \
   -H "Content-Type: application/json" \
-  -d '{"enabled": true, "budget_tokens": 8000, "task_types": ["bug"]}'
+  -d '{"enabled": true, "budget_tokens": 8000}'
 
 # Disable
 curl -X POST http://localhost:5001/api/thinking \
@@ -414,8 +434,10 @@ curl http://localhost:5001/api/thinking
 curl http://localhost:5001/api/providers
 ```
 
-Returns every registered provider with its config (API key value is redacted;
-`api_key_set` indicates whether the env var is populated).
+Returns `{"providers": {...}, "current": "<name>"}`: every registered
+provider with its config and `api_key_set` (whether its `api_key_env` is
+populated). A key given inline with `api_key` on registration is part of the
+config and is not redacted.
 
 ---
 
@@ -483,6 +505,6 @@ Returns every registered provider with its config (API key value is redacted;
 - [Pipeline Configuration](pipeline-configuration.md) — per-phase and per-project provider overrides
 - `swarm/provider_utils.py` — `LLM_PROVIDERS` defaults and `TOKEN_PRICING` table
 - `swarm/api_config.py` — `/api/provider`, `/api/providers`, `/api/thinking` endpoints
-- `swarm/orchestrator.py:rotate_provider()` — fallback rotation logic
+- `swarm/orchestrator.py:rotate_provider()` — fallback choice; `swarm/llm_utils.py` — when an agent switches
 - `swarm/provider_usage.py` — per-provider usage (`/api/provider-usage`) and the cutover's fallback check
 - `swarm/model_faults.py` — empty-reply detection reported in `/api/health`

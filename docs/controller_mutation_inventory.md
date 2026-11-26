@@ -307,8 +307,8 @@ These should become the only approved entry points for head resolution, root-tas
   - historical ghost nodes from `task-history.jsonl`
   - plan ghosts from `plans.task_graph`
   - styling cue for canonical head via `get_project_head()`
-- [`dashboard.js`](../dashboard.js)
-  - renders dependency graph from `/api/deps/dot`
+- [`dashboard_deps_integrity.js`](../dashboard_deps_integrity.js)
+  - renders dependency graph from `/api/dependencies/dot`
   - exposes `history_limit` operator control
   - keeps local view transform state separate from graph data
 

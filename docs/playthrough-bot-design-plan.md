@@ -1,5 +1,7 @@
 # Plan: Deterministic Completion Bot + Closure Playthrough Gate
 
+> Historical (2026-07): implementation plan. Built as `swarm/tools/playthrough_kit.py` plus a per-project `tests/playthrough_bot.py` (there is no `swarm/tools/playthrough_bot.py`) -- current behaviour: [playthrough-bot.md](playthrough-bot.md).
+
 ## Context
 
 The Void Patrol run-11 "art run" investigation found a menu button whose signal

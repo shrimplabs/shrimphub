@@ -12,7 +12,7 @@ Swarm Controller's plugin system lets you add new task types — or override how
 
 ## Creating a plugin
 
-1. Create a `.yaml` file in the `plugins/` directory at the project root.
+1. Create a `.yaml` file in the `plugins/` directory at the swarm root. `plugins/example_plugin.yaml.disabled` is a starting point; only files ending in `.yaml` load.
 2. Restart the server — plugins are loaded once at startup.
 
 That's it. The new task type is immediately available via `swarm_create_task(type="your_type")`.
@@ -209,7 +209,7 @@ Available template variables (same as built-in prompts):
 | `godot_status` | Human-readable Godot availability status |
 | `prompt_intent_variant` | Current intent prompt variant |
 
-Prompt files can use `<% include 'common/tools.md' %>` to pull in shared blocks from `prompts/common/`.
+Prompt files can use `<% include 'common/tools_godot.md' %>` (or any other file in `prompts/common/`) to pull in shared blocks.
 
 ---
 

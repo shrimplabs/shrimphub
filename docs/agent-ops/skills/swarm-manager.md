@@ -38,7 +38,7 @@ All fields optional. Create in the project root.
   "max_active_agents": 6,
   "lock_project": false,
   "max_lines": 5000,
-  "agent_timeout": 600,
+  "agent_timeout": 7200,
   "quota_limit_percent": 90,
   "llm_provider": "minimax",
   "task_selection_strategy": "priority"
@@ -51,7 +51,7 @@ All fields optional. Create in the project root.
 | `managed_projects` | `[]` | Projects to assign work (empty = all) |
 | `max_active_agents` | `3` | Max concurrent agents |
 | `lock_project` | `false` | `true` = one agent per project at a time |
-| `max_lines` | `5000` | Line count that triggers auto-refactor task |
+| `max_lines` | `5000` | Files over this many lines lower the project health score |
 | `quota_limit_percent` | `90` | Stop spawning at this API usage % |
 | `llm_provider` | `"minimax"` | Active LLM provider |
 
@@ -141,6 +141,7 @@ curl -X POST http://localhost:5001/api/agents/<id>/kill
 | `round_robin` | Cycle through projects evenly |
 | `dependency_aware` | Prioritise tasks whose dependencies are complete |
 | `least_recently_worked` | Pick project not touched longest |
+| `skill_match` | Match tasks to agent skills (reserved for agent pools) |
 
 ```bash
 curl -X POST http://localhost:5001/api/strategy \
@@ -173,10 +174,16 @@ curl -X PUT http://localhost:5001/api/projects/my-project \
   -H "Content-Type: application/json" \
   -d '{"locked": false}'
 
-# Add/update managed_projects at runtime (no restart needed)
+# Replace managed_projects at runtime (no restart needed); projects not in
+# the list become unmanaged
 curl -X POST http://localhost:5001/api/managed-projects \
   -H "Content-Type: application/json" \
   -d '{"managed_projects": ["project-a", "project-b", "new-project"]}'
+
+# Add one project without touching the others
+curl -X POST http://localhost:5001/api/managed-projects \
+  -H "Content-Type: application/json" \
+  -d '{"managed_projects": ["new-project"], "merge": true}'
 
 # Update paused projects
 curl -X POST http://localhost:5001/api/managed-projects \
@@ -221,7 +228,7 @@ curl -X POST http://localhost:5001/api/auto-mode \
 curl http://localhost:5001/api/history
 ```
 
-Completed tasks are also archived to `data/task-history.jsonl` when pruned from the database.
+Finished agents are archived to `data/agent-history.jsonl` and removed from the agents table. Tasks are never pruned: completed and failed tasks stay in the tasks table (`GET /api/tasks?include_completed=true`).
 
 ## Task Retry
 

@@ -19,8 +19,15 @@ Add a `rag` section to `config.json`:
 }
 ```
 
+The agent tool (`swarm/tools/core.py::rag_query`) reads only `enabled` and
+`index_path`; `backend` and `top_k` are used by the separate `swarm/rag/`
+adapter, and the tool's `top_k` comes from the call (default 5).
+
 The `index_path` must point to a compatible local index package containing
-`config.yaml` and the configured ChromaDB persistence directory. Keep that index
+`config.yaml` (with `vector_db`, `embeddings` and `retrieval` sections), the
+configured ChromaDB persistence directory, and a `src/` package providing
+`embeddings.Embeddings`, `vector_store.VectorStore` and `retriever.Retriever`;
+the tool imports those from the index directory. Keep that index
 outside this repository unless its licensing and size are appropriate for public
 distribution.
 

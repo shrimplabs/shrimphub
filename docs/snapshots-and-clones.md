@@ -25,6 +25,7 @@ curl -X POST http://localhost:5001/api/projects/my-game/snapshot \
 ```
 
 - Fails if any agent is actively running on the project
+- Fails (409) if a snapshot with that tag already exists
 - Tag must match `[a-zA-Z0-9_-]+`
 - Auto-generates a timestamped tag (`snap-20260802-143000`) if omitted
 
@@ -36,8 +37,9 @@ curl http://localhost:5001/api/projects/my-game/snapshots
 
 ### Restore a snapshot
 
-Resets the project's task graph in-place to the saved state and checks out the
-git tag in the project repo. The project name stays the same.
+Resets the project's task graph in-place to the saved state (all of the
+project's current tasks are deleted first) and runs `git reset --hard <tag>`
+in the project repo. The project name stays the same.
 
 ```bash
 curl -X POST http://localhost:5001/api/projects/my-game/restore \
@@ -64,7 +66,11 @@ Deletes the JSON file only — does not remove the git tag from the repo.
 
 Cloning forks a snapshot into a **new project** with a different name. The
 clone gets:
-- A full `git clone` of the source project repo into the workspace
+- A full `git clone` of the source project repo into the workspace, reset to
+  the snapshot's git tag, with its own bare origin at
+  `<workspace>/_remotes/<new_name>.git` (so a later pull cannot bring in the
+  source project's history)
+- Registration as a managed project
 - The source snapshot's task graph imported under the new project name
 - An optional different pipeline configuration baked into each task's metadata
 
@@ -137,10 +143,9 @@ curl -X POST http://localhost:5001/api/projects/my-game/clone \
     "tag": "pre-run12",
     "new_name": "my-game-adaptive-run12",
     "pipeline": "adaptive-flat",
+    "flat_provider": "minimax",
     "loop_model_routing": {
-      "early": "minimax",
-      "mid":   "athena",
-      "late":  "minimax"
+      "fast_provider": "athena"
     }
   }'
 ```
@@ -153,7 +158,7 @@ curl -X POST http://localhost:5001/api/projects/my-game/clone \
 | `new_name` | string | required | Name for the new project |
 | `pipeline` | string or list | inherit | Pipeline preset name or explicit phase list |
 | `flat_provider` | string | `"minimax"` | Provider for variant-f flat pipeline |
-| `loop_model_routing` | object | `{}` | Adaptive-flat per-loop routing config |
+| `loop_model_routing` | object | `{}` | Adaptive-flat routing config, merged over the clone's default (`fast_provider: "minimax-fast"`, `strong_provider: <flat_provider>`, `max_consecutive_cheap_loops: 3`); see [adaptive-flat.md](adaptive-flat.md) |
 | `quality_gate_mode` | string | `"final_tail"` | `"final_tail"`, `"run9_mid_final"`, or `"none"` |
 | `experiment_id` | string | auto | Tag stamped into task metadata for grouping |
 | `dependency_overrides` | object | `{}` | Override dep lists on specific source tasks |
@@ -165,7 +170,7 @@ curl -X POST http://localhost:5001/api/projects/my-game/clone \
 ```bash
 # 1. Run your baseline project to a stable state, then snapshot it
 curl -X POST http://localhost:5001/api/projects/void-patrol/snapshot \
-  -d '{"tag": "run12-baseline"}'
+  -H "Content-Type: application/json" -d '{"tag": "run12-baseline"}'
 
 # 2. Clone into multiple pipeline variants
 for variant in control variant-a variant-c variant-f; do
@@ -174,13 +179,15 @@ for variant in control variant-a variant-c variant-f; do
     -d "{\"tag\":\"run12-baseline\",\"new_name\":\"void-patrol-${variant}-run12\",\"pipeline\":\"${variant}\"}"
 done
 
-# 3. Add the new projects to managed_projects and let the swarm run them
+# 3. Clones are registered as managed projects already. To manage projects
+#    by hand, merge them into the list:
 curl -X POST http://localhost:5001/api/managed-projects \
   -H "Content-Type: application/json" \
-  -d '{"add": ["void-patrol-control-run12","void-patrol-variant-a-run12","void-patrol-variant-c-run12","void-patrol-variant-f-run12"]}'
+  -d '{"managed_projects": ["void-patrol-control-run12","void-patrol-variant-a-run12"], "merge": true}'
 
 # 4. Turn on auto mode and let agents fill all slots
-curl -X POST http://localhost:5001/api/auto-mode -d '{"enabled": true}'
+curl -X POST http://localhost:5001/api/auto-mode \
+  -H "Content-Type: application/json" -d '{"enabled": true}'
 
 # 5. After all variants finish, compare results
 python3 tools/probe_analytics.py
@@ -190,10 +197,10 @@ python3 tools/probe_analytics.py
 
 ## Storage
 
-Snapshot JSON files are saved to `data/snapshots/<project>__<tag>.json`. They
-are not gitignored — commit them if you want to preserve experiment baselines
-across machines.
+Snapshot JSON files are saved to `data/snapshots/<project>__<tag>.json`.
+`data/` is gitignored, so copy them elsewhere if you want to keep experiment
+baselines across machines.
 
 Git tags are created in the source project's repo at snapshot time. The clone
-checks out that tag before cloning, so the new project's git history starts
-at the exact commit the snapshot was taken from.
+copies the repo and then hard-resets it to that tag, so the new project's
+working tree starts at the exact commit the snapshot was taken from.

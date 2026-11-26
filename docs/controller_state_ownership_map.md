@@ -65,7 +65,7 @@ This is the condensed ownership view derived from the mutation audits in [contro
 
 - Canonical source today: config/orchestrator globals in [api.py](../swarm/api.py) and [orchestrator.py](../swarm/orchestrator.py)
 - UI reflection:
-  - [dashboard.js](../dashboard.js)
+  - `dashboard-core.js` (reads `/api/managed-projects`)
 - Risk:
   - not the same source as the project registry/sidebar
 

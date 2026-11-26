@@ -47,11 +47,11 @@ It scans all `.gd` files for parse/load errors, excluding `addons/`, `test/`, an
 
 **Must be committed inside each game project. Do NOT gitignore it there.**
 
-GUT is run as part of post-task validation for all task types. If the addon is missing or the folder is empty, every single validation will fail with:
+GUT runs as part of post-task validation (except for `qa`, `hybrid_qa` and `art_pass` tasks) when `addons/gut/` holds a complete install (`gut_loader.gd` present) and the project has a `test/` or `tests/` directory. If the addon is missing or incomplete, GUT is silently skipped, so the project gets no unit-test coverage from validation. A half-copied addon that the project still references can fail every run with:
 ```
 ERROR: Failed loading resource: res://addons/gut/gut_cmdln.gd
 ```
-This will cause every completed task to immediately spawn a bug task, creating an infinite failure loop.
+which makes every completed task spawn a bug task.
 
 Source: https://github.com/bitwes/Gut (pinned to v9.6.0, MIT license)
 
@@ -71,7 +71,7 @@ enabled=PackedStringArray("res://addons/gut/plugin.cfg")
 
 ## 4. `test/` directory with at least one GUT test file
 
-The validator looks for GUT test directories (`test/` or `tests/`). An empty test suite passes cleanly. A missing suite causes GUT to error.
+The validator looks for GUT test directories (`test/` or `tests/`). An empty test suite passes cleanly. With no test directory, GUT is skipped (logged as "GUT installed but no test/ or tests/ dir").
 
 Minimum viable test file (`test/unit/test_placeholder.gd`):
 ```gdscript
@@ -115,7 +115,10 @@ All boilerplate is pre-staged in `swarm-controller/templates/godot/`:
 templates/godot/
   addons/gut/              — not bundled here; installed from the local cache
   autoload/state_server.gd — TCP state endpoint for QA agent
+  autoload/test_harness.gd — checkpoint harness for harness_qa (optional; see templates/godot/README.md)
+  autoload/analytics_reporter.gd — optional telemetry autoload
   check_scripts.gd         — post-task validation script
+  export_presets.cfg       — default export presets
   icon.svg                 — portable default project icon
   test/unit/test_placeholder.gd — minimal passing GUT test
 ```

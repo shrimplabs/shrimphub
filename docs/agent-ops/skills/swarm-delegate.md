@@ -80,7 +80,7 @@ import requests, time, sys
 task_id = sys.argv[1]
 deadline = time.time() + 300  # 5 min
 while time.time() < deadline:
-    r = requests.get(f'http://localhost:5001/api/tasks/{task_id}').json()
+    r = requests.get(f'http://localhost:5001/api/tasks/{task_id}').json().get('task', {})
     status = r.get('status','?')
     agent_id = r.get('agent_id','')
     if status == 'in_progress' and agent_id:
@@ -111,7 +111,7 @@ deadline = time.time() + 7200  # 2 hour max
 last_phase = ''
 while time.time() < deadline:
     # Check task status
-    t = requests.get(f'http://localhost:5001/api/tasks/{task_id}').json()
+    t = requests.get(f'http://localhost:5001/api/tasks/{task_id}').json().get('task', {})
     status = t.get('status','?')
     if status in ('completed','failed','cancelled'):
         print(f'DONE status={status}')
@@ -121,8 +121,8 @@ while time.time() < deadline:
         break
     # Check agent log for phase transitions
     try:
-        log = requests.get(f'http://localhost:5001/api/agents/{agent_id}/log?tail=50').json()
-        lines = log.get('lines', []) if isinstance(log, dict) else []
+        out = requests.get(f'http://localhost:5001/api/agents/{agent_id}/output').json()
+        lines = out.get('output', '').splitlines()[-50:]  # output = last 8000 chars of the log
         for line in reversed(lines):
             if 'PHASE:' in line or 'Pipeline' in line or 'complete' in line.lower():
                 if line != last_phase:
@@ -150,7 +150,7 @@ After the task reaches a terminal state:
 ```bash
 curl -s "http://localhost:5001/api/tasks/TASK_ID" | python3 -c "
 import json, sys
-t = json.load(sys.stdin)
+t = json.load(sys.stdin)['task']
 meta = t.get('metadata', {})
 status = t['status']
 print(f'Status: {status}')
@@ -162,7 +162,7 @@ if status == 'failed':
     print()
     print('Options:')
     print(f'  Reset: curl -s -X POST http://localhost:5001/api/tasks/{t[\"id\"]}/reset -H \"Content-Type: application/json\" -d \"{{}}\"')
-    print(f'  Log: curl -s http://localhost:5001/api/agents/<agent_id>/log')
+    print(f'  Log: curl -s http://localhost:5001/api/agents/<agent_id>/output')
 "
 ```
 
@@ -215,7 +215,7 @@ In that case, use `/swarm` to create a multi-task plan instead, or ask the user 
 **Task not picked up after 5 minutes:**
 ```bash
 curl -s http://localhost:5001/api/auto-mode  # is auto mode on?
-curl -s http://localhost:5001/api/dependencies/ready | python3 -c "import json,sys; tasks=json.load(sys.stdin); tasks=tasks if isinstance(tasks,list) else tasks.get('tasks',tasks.get('ready',[])); print([t['id'] for t in tasks if t.get('project')=='PROJECT'])"
+curl -s http://localhost:5001/api/dependencies/ready | python3 -c "import json,sys; tasks=json.load(sys.stdin).get('ready',[]); print([t['id'] for t in tasks if t.get('project')=='PROJECT'])"
 ```
 
 **Task keeps failing:**

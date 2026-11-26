@@ -26,10 +26,16 @@ curl -s -X POST http://localhost:5001/api/spawn-batch \
 curl -s -X POST http://localhost:5001/api/auto-mode \
   -H "Content-Type: application/json" -d '{"enabled": true}'
 
-# Spawn for a specific project
+# Spawn for a specific project: runs its highest-priority ready task, or
+# creates one from type/description if none is ready. Refused while auto mode
+# is off unless "force": true.
 curl -s -X POST http://localhost:5001/api/spawn \
   -H "Content-Type: application/json" \
-  -d '{"project": "my-game", "type": "feature", "description": "Add combat"}'
+  -d '{"project": "my-game", "type": "feature", "description": "Add combat", "force": true}'
+
+# Spawn one specific task
+curl -s -X POST http://localhost:5001/api/spawn \
+  -H "Content-Type: application/json" -d '{"task_id": "<id>", "force": true}'
 ```
 
 ## Checking Status
@@ -114,8 +120,13 @@ curl -s -X POST http://localhost:5001/api/agents/<id>/kill
 ## Project Management
 
 ```bash
-# Rescan all project file sizes
+# Rescan file sizes of managed projects
 curl -s -X POST http://localhost:5001/api/rescan
+
+# Add a project to managed_projects (merge keeps the others)
+curl -s -X POST http://localhost:5001/api/managed-projects \
+  -H "Content-Type: application/json" \
+  -d '{"managed_projects": ["my-game"], "merge": true}'
 
 # Lock / unlock a project manually
 curl -s -X PUT http://localhost:5001/api/projects/my-game \

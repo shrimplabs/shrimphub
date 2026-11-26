@@ -32,16 +32,10 @@ representative flow per project.
 
 ## Representative Seeds
 
-The first-pass seed set is codified in:
-
-- `swarm/closure/project_seeds.py`
-- `docs/closure_representative_project_seeds.md`
-
-Current seeded project classes:
-
-- one web/typescript project
-- one python project
-- one Godot project
+Seeds are codified in `swarm/closure/project_seeds.py` (`_RAW_PROJECT_SEEDS`).
+The module docstring shows the format with an example Godot seed. A project
+without a seed falls through to an auto-generated, profile-based proposal
+(TypeScript, Godot or Python).
 
 These seeds are starter contracts, not automatically applied policy.
 

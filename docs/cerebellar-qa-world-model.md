@@ -1,5 +1,7 @@
 # Cerebellar QA World Model
 
+> Design proposal. The `world_model.py` module and `world_model_instructions.yaml` described here do not exist in the codebase; current deterministic QA paths are `harness_qa`, `scenario_qa` and playthrough bots ([playthrough-bot.md](playthrough-bot.md)).
+
 ## Motivation
 
 The current QA agent is slow because it leans heavily on vision queries (~9s each) to verify

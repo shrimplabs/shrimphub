@@ -1,5 +1,7 @@
 # RFC: Immutable Task History Refactor
 
+> Historical (2026-05): adopted. Completed, failed and cancelled tasks now stay in the tasks table permanently and `data/task-history.jsonl` is no longer written -- current behaviour: `prune_history()` in `swarm/agent_lifecycle.py`.
+
 **Status:** Under review  
 **Authors:** SHRIMP contributors
 **Date:** 2026-05-25

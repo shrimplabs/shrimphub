@@ -70,3 +70,10 @@ For broader confidence before merging:
 ```bash
 python -m pytest tests/test_release_hygiene.py tests/test_db.py tests/test_api.py tests/test_project_graph_policy.py tests/test_concurrency_dependencies.py tests/test_improvements.py tests/test_lifecycle.py tests/test_orchestrator.py tests/test_chat_actions.py tests/test_code_nav_tools.py tests/test_web_search_fetch.py tests/test_login.py tests/test_login_api.py -q
 ```
+
+## Publishing
+
+- Publish with `scripts/push-public.sh` (needs `gitleaks`), never a direct
+  `git push` of `main`: the public repository does not share this one's
+  history. Paths listed in `.publicignore` are left out. See
+  "Contributing / Publishing to GitHub" in `README.md`.
