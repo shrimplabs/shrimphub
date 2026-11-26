@@ -128,60 +128,100 @@ rm -rf dir         # not: rm -r dir
 ## Architecture
 
 ```
-swarm_runner.py              thin entry point + generate_task_script()
+swarm_runner.py              entry point + generate_task_script() (builds each agent's prompt and wrapper script)
 swarm_mcp_server.py          MCP server exposing swarm API as tools (register in ~/.claude/settings.json)
 sync_templates.py            sync state_server.gd + test_harness.gd to all managed Godot projects
-swarm/api.py                 Flask app factory, registers all api_*.py route modules, monitor thread (1443 lines)
-swarm/orchestrator.py        high-level scheduling, fill_slots, quota, infra-freeze check (1616 lines)
-swarm/agent_runtime.py       LLM tool loop + prompt selection + continuation logic (1913 lines)
-swarm/agent_lifecycle.py     agent spawning, status checking, prune_history (851 lines)
-swarm/agent_finish.py        agent completion pipeline: worktree phase, diff, validation, auto-tasks (1201 lines)
-swarm/agent_recovery.py      task retry, research feeder escalation, plan validation (1455 lines)
-swarm/agent_loop_helpers.py  loop stall detection, wrap-up warning helpers
-swarm/agent_auto_tasks.py    auto-QA, auto-audit, auto-integration spawning
+sync_state_port.py           sync the STATE_PORT env-var fix to all Godot projects
+validate_godot.py            run Godot validation without GUI popups
+scan_learnings.py            summarise data/learnings/ into data/AUDIT_LEARNINGS_REPORT.md
+swarm/api.py                 Flask app factory, registers all api_*.py route modules, monitor thread, quota watcher
+swarm/orchestrator.py        high-level scheduling, fill_slots, quota, infra-freeze check
+swarm/agent_runtime.py       agent entry (main): phase pipeline or flat LLM tool loop, prompt selection, continuation logic
+swarm/agent_lifecycle.py     agent spawning, subprocess env, timeouts, status checking, finish threads, prune_history
+swarm/agent_finish.py        agent completion pipeline (_finish_agent): worktree phase, diff, validation, auto-tasks
+swarm/agent_recovery.py      task retry, research feeder escalation, project_plan subtask validation
+swarm/agent_loop_helpers.py  loop stall detection, wrap-up warnings, continuation spawning, context compaction
+swarm/agent_auto_tasks.py    auto-QA, auto-integration, sprint QA and playthrough-bot spawning
+swarm/agent_token.py         agent-side helpers for the per-spawn API token
 swarm/runtime_config.py      agent config variables (WORKSPACE, PROJECT, etc.) and sync helpers
-swarm/runtime_helpers.py     file locking, path normalization, API helpers, project activity context
-swarm/tool_dispatch.py       tool validation (_TOOL_REQUIRED_ARGS) and dispatch table (execute_tool) (693 lines)
-swarm/meta_investigation.py  out-of-band LLM investigator for repeated errors (178 lines)
-swarm/db.py                  SQLite layer (WAL, thread-local connections, schema evolution) (1532 lines)
-swarm/tasks.py               Task dataclass + SQLiteTaskSource (391 lines)
-swarm/projects.py            Project dataclass + SQLiteProjectRegistry (826 lines)
-swarm/agents.py              Agent dataclass + SQLiteAgentTracker (874 lines)
-swarm/strategies.py          Task selection strategies (325 lines)
-swarm/dependencies.py        DAG + cycle detection (476 lines)
-swarm/analytics.py           Read-only aggregate queries for the dashboard Analytics panel (521 lines)
-swarm/circuit_breaker.py     Per-provider circuit breaker (open/half-open/closed state machine) (302 lines)
-swarm/constants.py           Module-level constants (MAX_TOOL_LOOPS, AGENT_TIMEOUT, etc.)
-swarm/events.py              Intra-process event bus for AGENT_FINISHED/AGENT_EXITED lifecycle events (162 lines)
-swarm/gardener_knowledge.py  Shared pattern-memory store written by the Gardener meta-agent (256 lines)
-swarm/log_rotation.py        Log file rotation + signal extraction at agent-finish time (318 lines)
-swarm/provider_utils.py      LLM provider configs + resolution helpers
-swarm/llm_utils.py           LLM call helpers shared across modules (773 lines)
-swarm/model_routing.py       Per-task model/provider routing based on pipeline config
-swarm/pipeline.py            Pipeline phase definitions and execution (419 lines)
-swarm/project_graph_policy.py  Closure-aware dep graph expansion policy (425 lines)
-swarm/plugins.py             Plugin/extension loading (373 lines)
-swarm/platform.py            Platform detection and OS-specific helpers (253 lines)
-swarm/godot_bootstrap.py     Godot project bootstrap scaffolding helpers
-swarm/branch_intent.py       Branch naming intent metadata
-swarm/experiment_metadata.py Experiment arm tagging + metrics stamping
-swarm/integrity.py           Integrity health checks (task authority, orphan detection)
-swarm/learnings.py           Learning/feedback management
+swarm/runtime_helpers.py     file locking, path normalization, API helpers, project activity context, lock-conflict handoff
+swarm/tool_dispatch.py       tool validation (_TOOL_REQUIRED_ARGS), authority gating and dispatch table (execute_tool)
+swarm/meta_investigation.py  out-of-band LLM investigator for repeated errors
+swarm/db.py                  SQLite layer (WAL, thread-local connections, schema evolution)
+swarm/tasks.py               Task dataclass + SQLiteTaskSource
+swarm/projects.py            Project dataclass + SQLiteProjectRegistry
+swarm/agents.py              Agent dataclass + SQLiteAgentTracker
+swarm/strategies.py          Task selection strategies
+swarm/dependencies.py        DAG + cycle detection
 swarm/task_chains.py         Auto-chain tasks to project HEAD
 swarm/task_mutations.py      Centralized task mutation helpers
-swarm/validation.py          Post-task validation (Godot + Python) (1568 lines)
-swarm/worktree.py            Git worktree isolation for validation runs (336 lines)
+swarm/task_history.py        refile history: what earlier reports of the same bug tried, for the next agent
+swarm/integrity.py           Shared integrity predicates (task status, project HEAD, agent/task match)
+swarm/blocked.py             report_blocked holds: store the report, release with an operator reply
+swarm/controller_issues.py   operator inbox in data/controller_issues.jsonl
+swarm/analytics.py           Read-only aggregate queries for the dashboard Analytics panel
+swarm/circuit_breaker.py     Per-provider circuit breaker (open/half-open/closed state machine)
+swarm/config_store.py        safe read-modify-write of config.json (the only sanctioned writer)
+swarm/constants.py           Module-level constants (MAX_TOOL_LOOPS, AGENT_TIMEOUT, phase loop limits, etc.)
+swarm/events.py              Intra-process event bus for AGENT_FINISHED/AGENT_EXITED lifecycle events
+swarm/gardener_knowledge.py  Shared pattern-memory store written by the Gardener meta-agent
+swarm/learnings.py           capture observations from completed runs, inject them into later prompts
+swarm/log_rotation.py        Log file rotation + signal extraction at agent-finish time
+swarm/guard_log.py           fixed-prefix [GUARD] / [EGRESS] log lines counted by log_rotation
+swarm/containment_breaker.py suspend auto-mode on a spike of guard-blocked calls (containment_breaker_enabled)
+swarm/sandbox.py             macOS seatbelt (sandbox-exec) wrapper for agent subprocesses (sandbox_agents)
+swarm/api_authz.py           request classification + agent-token scope enforcement (before_request)
+swarm/git_push.py            controller-side git fetch / push for agent projects (push_after_merge)
+swarm/provider_utils.py      LLM provider configs + resolution helpers
+swarm/provider_usage.py      subscription usage for every provider, normalized to percent used
+swarm/llm_utils.py           LLM call helpers and tool-call parsing shared across modules
+swarm/model_routing.py       tool-lookahead heuristics for fast/strong switching within a loop
+swarm/model_policy.py        strategic routing policy: task_type x phase x complexity -> tier
+swarm/model_faults.py        empty replies / provider faults per provider, phase and backend (for /api/health)
+swarm/pipeline.py            Pipeline phase definitions and execution (run_pipeline)
+swarm/project_graph_policy.py  task-graph validation and repair-prompt policy
+swarm/project_kind.py        single source of truth for "is this a Godot / Python / TypeScript project?"
+swarm/plugins.py             agent profile plugin loader
+swarm/platform.py            OS helpers: process trees, Godot binary lookup, game/orphan process discovery
+swarm/godot_bootstrap.py     cache GUT and install it into Godot projects
+swarm/branch_intent.py       keep the original task objective across bug/recovery chains
+swarm/experiment_metadata.py Experiment arm tagging + metrics stamping
+swarm/validation.py          Post-task validation per project type, baseline capture, Unreal builds
+swarm/worktree.py            per-agent git worktrees: create, merge (per-project lock), cleanup
 swarm/vision.py              Vision model dispatch (MCP, local mlx-vlm, REST)
 swarm/mcp_client.py          MCP server subprocess management
-swarm/qa_tools.py            QA/vision tools: StateServer, click_element, vision_query (2018 lines)
+swarm/qa_tools.py            QA/vision tools: StateServer, click_element, vision_query
+swarm/balance_check.py       game-vs-bot check for playthrough bots that stop making progress
+swarm/game_log.py            warnings/errors from an Unreal game log (game_log tool)
+swarm/unreal.py              Unreal support: engine discovery, build command, error parsing, crash-reporter reaping
+swarm/unreal_remote.py       remote Unreal build worker over SSH (unreal_build_host)
+swarm/unreal_timing.py       where an Unreal task's time goes (data/unreal_timings.jsonl)
+swarm/unreal_template.py     render templates/unreal into a new project directory
+swarm/telemetry_db.py        anonymous play-telemetry SQLite layer (data/telemetry.db)
+swarm/player_data.py         turn telemetry aggregates into a prompt text block
 swarm/prompts.py             Prompt loading and template rendering
-swarm/plan_cleanup.py        Sprint plan snapshot cleanup
+swarm/plan_cleanup.py        backward-compatible re-export of swarm/maintenance/plans.py
 swarm/login.py               Auth helpers
-swarm/rag/                   RAG backend (ChromaDB)
-swarm/tools/core.py          Agent tool implementations: file I/O, git, web, task creation, MCP (483 lines)
-swarm/tools/knowledge.py     Shared knowledge base + scratchpad tools (366 lines)
-swarm/closure/               Closure/verification system: proposals, regressions, runs, specs, status (~2524 lines)
-swarm/phases/                Per-phase agent loop implementations (plan, scout, diagnose, synthesize, work, validate, art, create_tasks — ~2733 lines total)
+swarm/rag/                   RAG adapter (optional): ChromaDB and FAISS backends
+swarm/tools/                 agent tool functions (__init__.py re-exports them):
+  core.py                    MCP calls, rag_query, web_search, fetch_url, broadcast, delegate_helper; re-exports file/shell tools
+  files.py                   file I/O tools
+  shell.py                   run_command / run_python, Godot detection, git commit/push/fetch/sync
+  tasks.py                   task graph tools: create, list, split, prune, cancel, insert dependency
+  knowledge.py               scratchpad, per-project knowledge and shared knowledge tools
+  _shared.py                 config vars shared by core.py and path_guard.py
+  path_guard.py              path protection and command safety helpers
+  shell_guard.py             command / Python-source denylist for agent shells
+  controller_notice.py       the note shown to agents that reach into the controller
+  blocked.py                 report_blocked tool
+  observe_common.py          shared observe layer for QA agents, scenario replayer and playthrough bots
+  scenario_qa.py             deterministic scenario executor for Godot QA
+  playthrough_kit.py         genre-agnostic scaffold for per-project completion bots
+  gpu_scheduler.py           generate_image / generate_3d_asset via a GPU job scheduler
+  unreal_assets.py           unreal_edit_assets: the only way agents change Unreal binary assets
+  unreal_editor.py           unreal_editor: a live headless editor per agent, driven through Unreal MCP
+swarm/closure/               Closure/verification system: specs, proposals, runs, regressions, status, verification, repair planning, documents, escalation, seeds
+swarm/phases/                Per-phase agent loop implementations (plan, scout, diagnose, synthesize, work, validate, art, create_tasks)
 swarm/maintenance/
   agents.py                  Agent maintenance (restart, reconciliation)
   plans.py                   Sprint plan snapshot management
@@ -190,44 +230,63 @@ swarm/maintenance/
   file_locks.py              File lock tracking and cleanup
 
 # Route modules (registered into api.py)
-swarm/api_agents.py          Agent lifecycle endpoints (214 lines)
-swarm/api_auth.py            Authentication (80 lines)
-swarm/api_broadcast.py       Broadcast read/write (shared knowledge) (75 lines)
-swarm/api_analytics.py       Analytics aggregate query endpoints (64 lines)
-swarm/api_chat.py            Unified chat co-pilot + project creation wizard (2429 lines)
-swarm/api_config.py          Configuration management (604 lines)
-swarm/api_deps.py            Dependency graph + integrity diagnostics (1505 lines)
-swarm/api_history.py         Task/agent history (174 lines)
-swarm/api_metrics.py         Health metrics (525 lines)
-swarm/api_plans.py           Sprint planner management (131 lines)
-swarm/api_projects.py        Project management (1047 lines)
-swarm/api_spawn.py           Agent spawning (191 lines)
-swarm/api_snapshots.py       Sprint plan snapshot CRUD (895 lines)
-swarm/api_tasks.py           Task CRUD & batch creation (969 lines)
-swarm/api_webhook.py         Webhook firing (145 lines)
-swarm/api_wizard.py          Project creation wizard routes (1618 lines)
-swarm/api_gardener.py        Gardener meta-agent routes + scheduler (287 lines)
-swarm/api_librarian.py       Librarian meta-agent routes + trigger logic (244 lines)
-swarm/api_cartographer.py    Cartographer meta-agent routes + interval scheduling (279 lines)
-swarm/api_archaeologist.py   Archaeologist meta-agent routes + stall detection (260 lines)
-swarm/api_scheduler.py       Scheduler meta-agent routes + periodic task creation (334 lines)
-swarm/api_meta_auditor.py    Meta-auditor routes + cross-project audit scheduling (305 lines)
-swarm/api_meta.py            Meta-agent coordination + mode flag (146 lines)
+swarm/api_agents.py          Agent lifecycle endpoints
+swarm/api_auth.py            Authentication
+swarm/api_broadcast.py       Broadcast read/write (shared knowledge)
+swarm/api_analytics.py       Analytics aggregate query endpoints
+swarm/api_chat.py            Unified chat co-pilot, legacy chats, project creation from an overview, phase gates
+swarm/api_config.py          Configuration, provider, strategy and thinking routes
+swarm/api_deps.py            Dependency graph + integrity diagnostics
+swarm/api_history.py         Task/agent history
+swarm/api_metrics.py         Health metrics
+swarm/api_plans.py           Sprint planner management
+swarm/api_projects.py        Project management
+swarm/api_spawn.py           Agent spawning
+swarm/api_snapshots.py       Project snapshot and clone routes
+swarm/api_tasks.py           Task CRUD & batch creation
+swarm/api_telemetry.py       anonymous play-telemetry ingest and aggregates (no IPs stored)
+swarm/api_tools.py           controller-side web_search and fetch_url for sandboxed agents
+swarm/api_webhook.py         Webhook firing
+swarm/api_wizard.py          Project creation wizard routes
+swarm/api_gardener.py        Gardener meta-agent routes + scheduler
+swarm/api_librarian.py       Librarian meta-agent routes + trigger logic
+swarm/api_cartographer.py    Cartographer meta-agent routes + interval scheduling
+swarm/api_archaeologist.py   Archaeologist meta-agent routes + stall detection
+swarm/api_scheduler.py       Scheduler meta-agent routes + periodic task creation
+swarm/api_meta_auditor.py    Meta-auditor routes + cross-project audit scheduling
+swarm/api_meta.py            Meta-agent coordination + mode flag
 
+# Standalone tools (details in tools/README.md)
 tools/swarm-code.py          CLI harness: fire-and-wait, --chat, --watch, --status (stdlib only)
+tools/shrimp-agent.py        interactive local coding agent on agent_runtime
+tools/pipeline-probe.py      run one task through chosen pipeline phases, no server
+tools/probe-batch.py         run many pipeline probes from a spec (tools/specs/*.json) and compare
+tools/probe_analytics.py     analytics instrumentation for pipeline-probe.py
+tools/pipeline-metrics.py    work-phase read/write ratio from agent logs
+tools/task_probe.py          dispatcher for per-task-type probes (*_probe.py)
+tools/qa_probe.py            QA stack check against a live Godot game, no LLM
+tools/feature_probe.py       feature critical path against a temporary Godot repo
+tools/harness_qa_probe.py    harness_qa checkpoint handshake check
+tools/art_pass_probe.py      art_pass critical path probe
+tools/plan_probe.py          plan critical path probe (task creation, write tools blocked)
+tools/game_harness.py        LLM-driven game player over the QA tools
+tools/graph_to_gif.py        render a project's dep-graph playback as an animated GIF
+tools/package_unreal.py      package an Unreal project for macOS and smoke-test the package
+tools/mistral_sign_in.py     sign in to a Mistral subscription and store the issued API key in .env
+tools/swarm-watchdog.sh      cron dead-man's switch: alert when the swarm is idle with pending work
 ```
 
 ### Key flow
 
-1. `swarm/api.py` `create_app()` initialises SQLite, syncs `swarm_runner` module globals, starts monitor thread, registers all `api_*.py` route modules
+1. `swarm/api.py` `create_app()` initialises SQLite, syncs `swarm_runner` module globals (`_wire_runtime()`), starts the monitor and quota-watcher threads, registers all `api_*.py` route modules
 2. Monitor calls `orchestrator.check_dep_violations()` → `orchestrator.check_agent_status()` (reap finished processes) → `orchestrator.fill_slots(generate_task_script)` when auto mode is on
 3. `generate_task_script(task)` in `swarm_runner.py` builds a thin Python wrapper that sets config vars then calls `swarm.agent_runtime.main()`
-4. `agent_runtime.main()` runs the tool loop: call LLM → parse `[TOOL_CALL]` → execute tool → repeat until `TASK_COMPLETE` (max 200 loops)
-5. `agent_lifecycle._finish_agent()` captures diff stat + token usage, handles retry logic, runs post-validation -- all in a per-agent finish thread (`start_finish_thread`), so slow validation never stalls the monitor
+4. `agent_runtime.main()` runs the phase pipeline (`pipeline.run_pipeline`, phases in `swarm/phases/`) when the task has one, otherwise the flat tool loop: call LLM → parse `[TOOL_CALL]` → execute tool → repeat until `TASK_COMPLETE` (max `MAX_TOOL_LOOPS`)
+5. `agent_finish._finish_agent()` (re-exported by `agent_lifecycle`) captures diff stat + token usage, handles retry logic, runs post-validation -- all in a per-agent finish thread (`agent_lifecycle.start_finish_thread`), so slow validation never stalls the monitor. The thread publishes `AGENT_FINISHED` on the event bus when done
 
 ### Important: module globals sync
 
-`swarm/api.py` imports `generate_task_script` from `swarm_runner` **and** syncs `swarm_runner`'s module-level globals before doing so:
+`swarm/api.py` (`_wire_runtime()`, called from `create_app()`) imports `generate_task_script` from `swarm_runner` **and** syncs `swarm_runner`'s module-level globals before doing so:
 
 ```python
 import swarm_runner as _runner_mod
@@ -255,8 +314,8 @@ flask_app = create_app(
 ### Timeout design
 
 Two independent limits apply to agents:
-- **Loop limit** (`MAX_TOOL_LOOPS = 200` in `swarm/constants.py`) -- the primary governor; agents exit cleanly at loop 200
-- **Wall-clock watchdog** (`AGENT_TIMEOUT = 7200s` default in `constants.py`, overridable via `config.json`) -- safety net for truly hung processes only; should not fire on working agents
+- **Loop limit** -- the primary governor; agents exit cleanly when it is reached. The flat loop uses `MAX_TOOL_LOOPS = 200` (`swarm/constants.py`; `playthrough_bot` gets 500, set in `swarm_runner.py`). Pipeline phases have their own limits in `constants.py` (work phase `WORK_MAX_LOOPS = 150`), overridable per task type with `phase_loop_limits_by_type` (built-in: art_pass work=300, refactor work=200)
+- **Wall-clock watchdog** (`AGENT_TIMEOUT = 7200s` default in `constants.py`, overridable via `config.json` `agent_timeout`) -- safety net for truly hung processes only; should not fire on working agents. `agent_lifecycle.effective_agent_timeout()` picks the value per task: task `metadata.agent_timeout` > `agent_timeout_by_type` > `agent_timeout_assets` (4 h) for long work (art_pass, playthrough_bot, or a description naming the headless editor or `unreal_edit_assets`) > `agent_timeout`
 
 ### Escalation and self-healing (progressive refinement model)
 
