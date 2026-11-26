@@ -389,3 +389,45 @@ def test_sweep_keeps_unmerged_commits_on_a_recover_branch():
     assert branch not in branches and "agent/cdcd8888" not in branches
     assert subprocess.run(["git", "show", "recover/abab7777:bot.py"], cwd=proj,
                           capture_output=True, text=True).stdout == "hours of work"
+
+
+def _branch_adding(name, files):
+    proj = _git_project(orchestrator.WORKSPACE / "game")
+    git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+    wt, branch = worktree._create_worktree(proj, name)
+    for rel, data in files.items():
+        (wt / rel).write_bytes(data)
+    subprocess.run(["git", "add", "-A"], cwd=wt, check=True)
+    subprocess.run(git + ["commit", "-qm", "agent"], cwd=wt, check=True)
+    return proj, wt, branch, git
+
+
+def test_an_identical_untracked_file_in_the_main_checkout_does_not_block_the_merge():
+    """sky-stack 2026-11-26: a Godot run in the main checkout generated the same
+    icon.svg.import the agent committed; the merge refused and the task looped
+    through MERGE CONFLICT retries it could not resolve."""
+    proj, wt, branch, git = _branch_adding("5eed0001-icon", {"icon.svg.import": b"[remap]\nuid=1\n"})
+    (proj / "icon.svg.import").write_bytes(b"[remap]\nuid=1\n")
+    (proj / "README.md").write_text("main moved on\n")  # not a fast-forward any more
+    subprocess.run(["git", "add", "README.md"], cwd=proj, check=True)
+    subprocess.run(git + ["commit", "-qm", "main"], cwd=proj, check=True)
+    _task("t50", "game")
+
+    assert worktree._merge_worktree_branch(proj, branch, "5eed0001-icon", "t50", worktree_path=wt) is True
+    tracked = subprocess.run(["git", "ls-files"], cwd=proj, capture_output=True, text=True).stdout.split()
+    assert "icon.svg.import" in tracked
+    assert "merge_conflict" not in (db.task_get("t50")["metadata"] or {})
+    assert subprocess.run(["git", "stash", "list"], cwd=proj, capture_output=True, text=True).stdout == ""
+
+
+def test_a_different_untracked_file_is_stashed_not_lost():
+    proj, wt, branch, _ = _branch_adding("5eed0002-cfg", {"settings.cfg": b"agent version\n"})
+    (proj / "settings.cfg").write_bytes(b"someone's local edit\n")
+    _task("t51", "game")
+
+    assert worktree._merge_worktree_branch(proj, branch, "5eed0002-cfg", "t51", worktree_path=wt) is True
+    assert (proj / "settings.cfg").read_bytes() == b"agent version\n"
+    stash = subprocess.run(["git", "stash", "list"], cwd=proj, capture_output=True, text=True).stdout
+    assert "untracked files in the way of merging" in stash
+    shown = subprocess.run(["git", "show", "stash@{0}^3:settings.cfg"], cwd=proj, capture_output=True).stdout
+    assert shown == b"someone's local edit\n"

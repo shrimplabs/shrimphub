@@ -191,6 +191,50 @@ def clear_merge_conflict(task_id: Optional[str]) -> None:
         db.task_update(task_id, {"metadata": meta})
 
 
+def _clear_untracked_merge_blockers(project_path: Path, branch: str) -> list:
+    """Make room for files *branch* adds that sit untracked in the main checkout.
+
+    git refuses a merge that would overwrite an untracked file ("untracked
+    working tree files would be overwritten by merge"), and the task's retry
+    cannot fix that from its worktree, so it used to loop through MERGE
+    CONFLICT runs (sky-stack, 2026-11-26: a Godot run in the main checkout had
+    generated the same icon.svg.import the agent committed). A copy identical
+    to the branch's is removed; any other is moved into a git stash, so
+    nothing is lost. Returns what was done, one line per file."""
+    def _git(*args, input_=None):
+        return subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=str(project_path),
+                              capture_output=True, timeout=30, input=input_)
+
+    base = _git("merge-base", "HEAD", branch).stdout.decode().strip()
+    if not base:
+        return []
+    added = set(_git("diff", "--name-only", "--diff-filter=A", "-z", base, branch).stdout.decode().split("\0")) - {""}
+    untracked = set(_git("ls-files", "--others", "--exclude-standard", "-z").stdout.decode().split("\0")) - {""}
+    blockers = sorted(added & untracked)
+    if not blockers:
+        return []
+    done, differing = [], []
+    for rel in blockers:
+        theirs = _git("show", f"{branch}:{rel}").stdout
+        path = project_path / rel
+        try:
+            same = path.is_file() and path.read_bytes() == theirs
+        except OSError:
+            same = False
+        if same:
+            path.unlink()
+            done.append(f"{rel}: identical to the branch's copy, removed")
+        else:
+            differing.append(rel)
+    if differing:
+        r = _git("stash", "push", "--include-untracked", "-m",
+                 f"swarm: untracked files in the way of merging {branch}", "--", *differing)
+        for rel in differing:
+            done.append(f"{rel}: differs from the branch's copy, moved to a git stash"
+                        if r.returncode == 0 else f"{rel}: could not be stashed ({r.stderr.decode().strip()[:120]})")
+    return done
+
+
 def _merge_worktree_branch(project_path: Path, branch: str, agent_id: str,
                            task_id: Optional[str],
                            worktree_path: Optional[Path] = None) -> bool:
@@ -210,6 +254,8 @@ def _merge_worktree_branch_locked(project_path: Path, branch: str, agent_id: str
                                    task_id: Optional[str],
                                    worktree_path: Optional[Path] = None) -> bool:
     try:
+        for line in _clear_untracked_merge_blockers(project_path, branch):
+            print(f"[Swarm] Before merging {branch}: {line}")
         result = subprocess.run(
             ["git", "merge", "--ff-only", branch],
             cwd=str(project_path), capture_output=True, text=True, timeout=30,
