@@ -468,29 +468,40 @@ Meta-agents are background agents that maintain and improve the swarm itself. Th
 | `paused_projects` | `[]` | Projects to skip |
 | `max_active_agents` | `3` | Concurrent agent limit |
 | `max_lines` | `5000` | Refactor threshold |
+| `file_extensions` | `[".gd"]` | Source extensions counted by project scans (file and line counts, refactor threshold) |
+| `language` | `"GDScript"` | Language name put into the prompt context built by `swarm/agents.py` |
+| `ignore_dirs` | `["addons", ".git", ".godot"]` | Directories skipped by project scans |
+| `ignore_extensions` | media/binary list | File extensions skipped by project scans (images, audio, fonts, archives, `.import`, `.uid`) |
 | `lock_project` | `false` | `true` = one agent/project |
 | `max_agents_per_project` | `0` | Fair-share cap on concurrent agents per project (in-progress tasks); `0` = no cap. Running agents are never killed -- an over-cap project just gets no new spawns until it drops below |
 | `max_agents_per_project_overrides` | `{}` | Per-project caps replacing `max_agents_per_project` for the named projects, e.g. `{"wide-game": 8, "tangled-game": 4}`: more agents for a wide task graph, fewer for one whose agents keep colliding on shared files. Same never-kill rule |
 | `agent_timeout` | `7200` | Seconds before watchdog kills agent (safety net only; the loop limit is the primary governor) |
+| `agent_timeout_by_type` | `{}` | Per-task-type watchdog seconds, e.g. `{"playthrough_bot": 10800}`. Task `metadata.agent_timeout` wins over it (`agent_lifecycle.effective_agent_timeout`) |
+| `agent_timeout_assets` | `14400` | Watchdog seconds for long work (`art_pass`, `playthrough_bot`, or a description naming the headless editor or `unreal_edit_assets`); never lower than `agent_timeout` |
 | `quota_limit_percent` | `90` | Stop spawning at this API usage % |
 | `llm_provider` | `"minimax"` | Active provider |
 | `llm_providers` | `{}` | Per-provider overrides (model, base_url, etc.) |
 | `mcp_servers` | `{}` | MCP server definitions |
-| `task_selection_strategy` | `"least_recently_worked"` | Task picker |
+| `task_selection_strategy` | `"priority"` | Task picker: `priority`, `least_recently_worked`, `round_robin`, `refactor_first`, `dependency_aware`, `skill_match` (the last two sort as `priority`). `config.example.json` sets `"least_recently_worked"` |
 | `auto_replan_projects` | `[]` | Projects that auto-spawn `project_plan` when task queue empties |
 | `qa_max_cycles` | `3` | Max times a QA agent may requeue itself before stopping |
 | `refile_research_threshold` | `2` | How many times a QA bug may come back after being completed before a research task runs first, asking whether it is fixable inside the project (`swarm/task_history.py`). `0` = off |
+| `escalation_policy` | built-in table | Per-task-type `max_attempts` / `on_exhaust` / `research_max_attempts` overrides, merged over `_DEFAULT_ESCALATION_POLICY` in `swarm/agent_recovery.py` (see Escalation policy above) |
 | `meta_investigation` | `true` | **EXPERIMENT** -- fires an out-of-band LLM investigator when the same error repeats 3+ times; injects a hint into the agent context. Set `false` to disable. |
 | `meta_investigation_provider` | `""` | LLM provider used for investigation calls (defaults to the main provider; set to `"claude"` etc. to override) |
+| `chat_provider` | `""` | Provider for the dashboard chat (unified chat, wizard); empty = `llm_provider`. Replies are capped at `project_chat_max_tokens` (default `16384`) |
 | `thinking_task_types` | `[]` | Task types that get thinking enabled (e.g. `["bug", "qa"]`) |
 | `thinking_task_budget` | `10000` | Thinking budget tokens for task types listed in `thinking_task_types` |
+| `thinking_enabled` / `thinking_budget` | `false` / `0` | Global thinking budget for the active provider, written by `POST /api/thinking` and re-applied at startup |
 | `vision_provider` | `"minimax-mcp"` | Vision model backend for QA agents |
-| `vision_provider_fast` | `"local"` | Fast vision backend (local mlx-vlm) |
+| `vision_provider_fast` | `""` | Vision backend for `model_tier="fast"` calls; empty = use `vision_provider` |
 | `vision_providers` | `{}` | Per-vision-provider config overrides |
 | `rag` | `{}` | RAG config (`enabled`, `index_path`, `backend`, `top_k`) -- see RAG section below |
 | `completion_webhook_url` | `""` | URL to POST when an agent completes |
 | `fallback_providers` | `[]` | Provider names to try if primary fails |
 | `godot_path` | `""` | Absolute path to Godot binary; inherited by agents as `GODOT_PATH` |
+| `xogot_path` / `xogot_projects` | `""` / `[]` | Projects listed in `xogot_projects` use the Xogot binary at `xogot_path` instead of Godot. Toggle per project via `POST /api/xogot-projects/<name>` |
+| `blender_path` | `""` | Blender binary given to agents as `BLENDER_PATH` (else `$BLENDER_PATH`, else `blender` on `PATH`) |
 | `unreal_engine_path` | `""` | Unreal engine root (e.g. `/Users/Shared/Epic Games/UE_5.8`); default = launcher install matching the `.uproject` EngineAssociation. See `swarm/unreal.py` |
 | `unreal_xcode_path` | `""` | Xcode.app used for Unreal builds (exported as `DEVELOPER_DIR`); UE 5.8 rejects Xcode 26.4, so point this at e.g. `/Applications/Xcode-26.1.1.app` |
 | `unreal_build_timeout` | `1800` | Seconds per Unreal editor-target build (also the max wait for a build slot) |
@@ -504,19 +515,25 @@ Meta-agents are background agents that maintain and improve the swarm itself. Th
 | `unreal_remote_engine_path` | `"UnrealEngine/UE_5.8"` | Engine root on the worker, relative to the remote home |
 | `unreal_remote_max_builds` | `2` | Concurrent builds on the remote worker |
 | `unreal_remote_qa` | `true` | When `unreal_build_host` is set, QA agents' `launch_game`/`harness_launch_game` run Unreal games on the worker's GPU (off-screen) via the controller (`POST /api/projects/<own>/qa-game`; agents cannot ssh) with the StateServer/TestHarness ports tunnelled to 127.0.0.1. Falls back to a local game if the worker is unreachable. Bots started from `run_command` run locally unless given `--no-launch --port` of a tool-launched game Agents read a game's warnings/errors with the `game_log()` tool (`swarm/game_log.py`): their own last game, else the project's last remote QA game (`qa-game` action `log`, fetched over ssh by the controller) |
-| `minimax_base_url` | MiniMax default | Override MiniMax API endpoint |
-| `disable_remote_repo` | `true` | Set `false` to enable Gitea repo provisioning in the wizard |
-| `login_required` | `false` | Set `true` to enable session auth (API open to network by default) |
+| `minimax_base_url` | -- | **Not read by the code.** Set the MiniMax endpoint with `llm_providers.minimax.base_url` |
+| `disable_remote_repo` | `false` | Set `true` to skip remote repo creation in the wizard. Creation also needs `gitea_host`, `gitea_user`, `gitea_pass` and `gitea_org` (default `"example-org"`); without them it is skipped. `config.example.json` sets `true` |
+| `login_required` | `false` | Set `true` to enable session auth; the server then binds to `127.0.0.1` instead of `0.0.0.0`. Credentials: `login_username`, `login_password_hash`, `login_salt` (see Security below) |
 | `agent_api_enforcement` | `"header"` | Agent-token scope enforcement mode (`swarm/api_authz.py`). `"header"`: requests carrying a per-spawn `X-Swarm-Agent-Token` are scoped to the agent's own project; requests without one (dashboard/CLI) behave exactly as before. `"strict"`: every mutating request (non-GET) must carry a valid agent token or an operator credential (`X-Swarm-Operator-Token` == `operator_token`, or a login session) -- otherwise 401. |
 | `operator_token` | `""` | Shared secret operators send as `X-Swarm-Operator-Token` in `strict` mode. `tools/swarm-code.py` and `swarm_mcp_server.py` read it from `SWARM_OPERATOR_TOKEN`; the dashboard reads `localStorage.swarm_operator_token`. Never forwarded to agents. |
 | `adaptive_flat` | `true` | Route each LLM call to fast/strong provider based on tool type (read-only → fast, write/commit → strong). Toggle live via `POST /api/adaptive-flat`. Set `false` to revert to phase-based pipelines. |
+| `loop_model_routing` | `{}` | Providers for adaptive-flat routing: `fast_provider`, `strong_provider` (top-level `fast_provider` / `strong_provider` also work). Merged with `project_pipelines.<p>._loop_model_routing` and task `metadata.loop_model_routing` (task wins) |
 | `model_policy` | `{}` | Strategic routing policy table: `task_type × phase × complexity → tier` (`fast`\|`strong`\|`either`) + whether intra-phase adaptive tool-lookahead is enabled. Opt-in per project via `model_policy.projects.<project>`; falls back to legacy `_work_provider`-style keys, then to a built-in default table that reproduces pre-graduation behavior exactly. See `swarm/model_policy.py`. |
 | `model_policy_enabled` | `true` | Master rollback switch for the `model_policy` layer. Toggle live via `POST /api/model-policy`. Set `false` to collapse every routing decision to the legacy-fallback path, without touching `model_routing.py`. |
 | `project_quota_caps` | `{}` | Opt-in per-project RPM/quota budget: `{"<project>": {"max_strong_loops_per_day": N}}`. Soft enforcement only — downgrades ambiguous ("either"-tier) routing decisions to fast once a project exceeds its budget; never downgrades an explicit `strong` ceiling (e.g. `complexity="complex"`) and never overrides the `STRONG_TOOLS` tool-lookahead safety net (a write/commit call always forces strong). Usage tracked in the `project_tier_usage` DB table, surfaced via `GET /api/analytics/cost`'s `tier_usage_by_project_7d`. |
-| `auto_scale` | `false` | Dynamically adjust `max_active_agents` based on 429 rate-limit responses |
-| `spawn_per_cycle` | `1` | Max agents to spawn per monitor fill cycle |
+| `auto_scale` | `false` | Dynamically adjust concurrency based on 429 rate-limit responses; `max_active_agents` becomes the ceiling |
+| `auto_scale_floor` | `1` | Concurrency that auto-scale starts from after a restart; it never goes below this |
+| `spawn_per_cycle` | `3` | Max agents to spawn per monitor fill cycle (`config.example.json` sets `1`) |
+| `auto_mode_enabled` | `false` | Auto-mode state, written by `POST /api/auto-mode` and restored at startup |
+| `event_bus_enabled` | `true` | Event bus for agent finish wake-ups (`swarm/events.py`). Toggle live via `POST /api/event-bus`; env `SWARM_EVENT_BUS=0` also turns it off |
+| `infra_freeze_threshold` | `5` | Consecutive infrastructure failures (which cost no attempt) before the monitor charges the task one real attempt |
 | `use_worktrees` | `true` | Run validation in git worktrees (isolated from main) |
 | `allow_self_modification` | `false` | Allow agents to edit swarm-controller's own code |
+| `fetch_url_allowed_hosts` | built-in doc list | Hosts agents may `fetch_url` (besides URLs from their own search results); replaces `DEFAULT_FETCH_ALLOWED_HOSTS` in `swarm/tools/core.py` |
 | `sandbox_agents` | `false` | macOS only. Wrap each agent subprocess in the `sandbox/agent.sb` seatbelt profile (`swarm/sandbox.py`). Kernel-enforced Layer 2 backstop to the in-process guards: denies reads/writes of `~/.ssh`, `~/.aws`, `~/.config/gh` and the keychain, denies writes outside the agent's OWN project, its worktree and its project's `_remotes/<project>.git` (plus data/tmp/caches) -- sibling projects and other agents' worktrees are read-only -- and denies outbound ports 80/443 so agents reach models only through the local proxies. Pushes to GitHub go through the controller (see `push_after_merge`). Never fails a spawn -- if unsupported it logs and runs with Layer 1 guards only. |
 | `asset_library_paths` | `[]` | Read-only asset folders agents may copy FROM (art passes). Agents can read them and use them as `cp` sources; they are never a write, `mv` or `rm` target. Home or filesystem root entries are ignored. Shown in the art_pass prompt. |
 | `push_after_merge` | `true` | After an agent's worktree branch merges, the controller pushes the project's current branch to `origin` with the operator's credentials (`swarm/git_push.py`). Sandboxed agents cannot reach GitHub themselves; agent `git_push` from a worktree defers to this, and outside a worktree calls `POST /api/projects/<own>/push`. Never forces. Reconciliation stays with agents: `git_sync` / `git_fetch` (and typed `git pull/fetch/push` in run_command) fetch through `POST /api/projects/<own>/fetch` and merge locally; a push rejected because origin moved spawns one `sync-origin-*` bug task (priority 90) for an agent to merge, resolve and commit. |
@@ -526,10 +543,15 @@ Meta-agents are background agents that maintain and improve the swarm itself. Th
 | `local_fallback_on_quota` | `false` | Fall back to a local LLM when quota is exhausted |
 | `quota_router_cutover` | `false` | At `quota_limit_percent`, keep agents running and spawning instead of suspending auto-mode and SIGSTOPping them: shrimp-router's MiniMax poller (`quota.cutover_percent`, default 90) skips every MiniMax backend until the window resets and serves each phase from its fallbacks. Once every fallback (OpenCode Go, Mistral; `swarm/provider_usage.py`) is also used up, the swarm suspends and freezes as before. Meta agents still pause |
 | `human_review_flag_enabled` | `false` | Surface tasks flagged by agents for human review |
-| `project_pipelines` | `{}` | Per-project pipeline overrides `{project: {pipeline: [], flat_provider: ..., pipeline_mode: ...}}` |
+| `playthrough_auto_enabled` | `false` | Auto-spawn (and re-run) a per-project `playthrough_bot` task once QA shows the game is ready (`agent_auto_tasks.auto_spawn_playthrough_task`) |
+| `integration_every` | `3` | Feature/polish completions on a game project between auto-spawned integration tasks |
+| `pipelines` | `{}` | Global phase list per task type, e.g. `{"feature": ["diagnose", "work"]}`; used only when adaptive-flat is off for the task |
+| `project_pipelines` | `{}` | Per-project overrides: `{project: {"<task_type>" or "*": [phases], "_flat_provider", "_work_provider", "_pipeline_mode", "_phase_loop_limits", "_loop_model_routing", "_experiment": {...}}}`. Task metadata wins over the project entry, which wins over `pipelines` |
+| `work_provider` / `plan_provider` / `scout_provider` / `synthesize_provider` / `compaction_provider` | `""` | Provider for that phase (or for compaction); empty = the active provider. `scout_loops` (`{task_type: N}`) caps scout loops when `scout_provider` is set |
 | `phase_loop_limits_by_type` | `{}` | Per-task-type phase loop limits, e.g. `{"art_pass": {"work": 300}}`. Default: art_pass work=300, refactor work=200, everything else=150. |
 | `meta_mode_enabled` | `false` | Master gate for all meta-agent scheduling |
 | `gardener_enabled` | `false` | Enable Gardener meta-agent (project survey + task pruning) |
+| `gardener_schedule` | `21600` | Seconds between Gardener runs |
 | `gardener_max_tasks_per_run` | `10` | Max tasks Gardener may create per run |
 | `gardener_skip_projects` | `[]` | Projects Gardener should not touch |
 | `librarian_enabled` | `false` | Enable Librarian meta-agent (prompt YAML auditing) |
@@ -542,6 +564,12 @@ Meta-agents are background agents that maintain and improve the swarm itself. Th
 | `archaeologist_stall_threshold_hours` | `72` | Hours of inactivity before Archaeologist fires |
 | `archaeologist_max_concurrent` | `2` | Max concurrent Archaeologist tasks |
 | `scheduler_enabled` | `false` | Enable Scheduler meta-agent (time-based task creation) |
+| `scheduler_interval_minutes` | `15` | Minutes between Scheduler runs |
+| `scheduler_allow_pause` / `scheduler_allow_agent_ceiling_adjust` | `true` / `true` | What the Scheduler agent is told it may do (pause projects, change the agent ceiling) |
+| `scheduler_off_peak_hours` | `[0, 6]` | Off-peak hour window given to the Scheduler agent |
+| `meta_auditor_enabled` | `false` | Enable the Meta-auditor (cross-project audit) |
+| `meta_auditor_interval_days` | `7` | Days between Meta-auditor runs (minimum 1) |
+| `meta_auditor_max_tasks` | `20` | Max tasks the Meta-auditor may create per run |
 | `log_retention_days` | `0` | Days to keep agent log files; 0 = disabled (no rotation) |
 | `log_rotation_action` | `"delete"` | What to do with old logs: `"delete"` or `"compress"` (gzip to `data/archives/YYYY-MM/`) |
 | `log_extract_signals` | `false` | Extract analytics signals from each agent log at finish time into `agent_signals` DB table |

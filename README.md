@@ -108,7 +108,7 @@ On Windows, set the Godot path explicitly in `config.json` using the `_console.e
 
 ## Configuration
 
-`config.json` at the project root (gitignored). All fields are optional — `config.example.json` has the full list with comments.
+`config.json` at the project root (gitignored). All fields are optional. `config.example.json` lists most keys with example values; the full table with code defaults is the Configuration section of [CLAUDE.md](CLAUDE.md#configuration).
 
 ```json
 {
@@ -130,7 +130,7 @@ On Windows, set the Godot path explicitly in `config.json` using the `_console.e
 | `agent_timeout` | `7200` | Wall-clock seconds before a hung agent is killed (safety net — the 200-loop limit is the primary governor) |
 | `quota_limit_percent` | `90` | Stop spawning when API quota exceeds this % |
 | `llm_provider` | `"minimax"` | Active LLM provider |
-| `task_selection_strategy` | `"least_recently_worked"` | How to pick the next task |
+| `task_selection_strategy` | `"priority"` | How to pick the next task (`config.example.json` sets `"least_recently_worked"`) |
 | `qa_max_cycles` | `3` | Max times a QA agent may requeue itself before writing a final report |
 | `thinking_task_types` | `[]` | Task types that get extended thinking enabled (e.g. `["bug"]`) |
 | `vision_provider` | `"minimax-mcp"` | Vision backend for QA agents |
@@ -175,7 +175,7 @@ Controls how the system handles tasks that exhaust their retry budget:
 - `on_exhaust: "research"` — spawns a read-only research feeder that diagnoses the failure and injects findings back into the original task for another attempt. The original task stays in the dependency graph.
 - `on_exhaust: "cancel"` — task is cancelled; no feeder spawned.
 
-When a research feeder itself exhausts, the original task is flagged `needs_human_review`, snoozed for 24 hours, and shown with a red border in the dashboard.
+When a research feeder itself exhausts, the original task goes back to `pending`. With `human_review_flag_enabled` on it is also flagged `needs_human_review`; it is snoozed only when the `SWARM_RESEARCH_SNOOZE_HOURS` environment variable is set.
 
 ## Security
 
