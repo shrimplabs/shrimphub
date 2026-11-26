@@ -15,6 +15,8 @@ Point it at a workspace full of projects, give it API keys, and it autonomously 
 - **Parallel agents** — multiple agents per project with file-level locking; task planner generates proper DAGs, not just chains
 - **Progressive refinement** — failed tasks retry with richer context each attempt (attempt 1: clean · attempt 2: +failure context · attempt 3+: +git diff + directive to try a different approach)
 - **Research feeder escalation** — when retries are exhausted, a read-only research agent diagnoses the root cause and injects findings back into the original task; the original task stays in the dependency graph, nothing is reparented
+- **Blocked exit** — an agent that cannot finish from where it is (a missing tool, service, file or credential) ends with `report_blocked` instead of building a workaround; the task is held with no attempt spent until an operator answers it, and the reply opens the next run
+- **Bugs that come back** — when QA files a bug again after it was "fixed", the new agent sees what earlier attempts changed and said; the second time it returns, a research task first asks whether it can be fixed inside the project at all
 - **Pre-flight baseline validation** — errors that existed before an agent ran are never counted as new failures; only regressions introduced by the agent trigger a bug task
 - **Dependency graph** — full DAG with cycle detection, parallel execution levels, critical path analysis, and self-healing (chains unblock automatically when a dep is pruned)
 - **Plugin system** — add new task types or override existing ones with a single YAML file; declare role, permission profile, prompt, tool allowlist/blocklist, and context providers (file, command, HTTP)
@@ -24,6 +26,9 @@ Point it at a workspace full of projects, give it API keys, and it autonomously 
 - **Harness QA** — deterministic checkpoint testing via `TestHarness` autoload; no vision model needed
 - **Scenario QA** — compiled JSON scenario files that replay end-to-end user flows; near-zero cost after the first run
 - **Art pass agents** — replace placeholder assets, wire up icons and sprites, screenshot-verify improvements
+- **Playthrough bots** — deterministic, zero-LLM bots that play a game to completion; when a bot stops making progress, a balance check models whether a perfect player could win and retunes a number or two if not ([details](docs/playthrough-bot.md))
+- **Agent containment** — each agent gets a per-spawn API token scoped to its own project; on macOS agents can also run inside a seatbelt sandbox (`sandbox_agents`). An agent that pokes at the controller gets a note pointing it to `report_controller_issue` rather than a refusal
+- **Model routing** — per-call or per-phase choice between a fast and a strong model by task type, phase and complexity (`model_policy`, adaptive flat routing)
 - **Auto-QA** — Godot projects automatically receive a QA task every 8 completions
 - **Auto-replan** — per-project opt-in that spawns a `project_plan` when the task queue empties
 - **Context compaction** — long agent conversations are summarised mid-run to stay within provider context windows
@@ -39,12 +44,12 @@ Point it at a workspace full of projects, give it API keys, and it autonomously 
 curl -fsSL https://shrimphub.ai/install.sh | bash
 ```
 
-The installer checks your Python version, clones the repo, sets up a virtual environment, prompts for your workspace path and API keys, detects Godot, and creates a `shrimphub` launcher command.
+The installer checks your Python version, clones the repo, sets up a virtual environment, prompts for your workspace path and API keys, detects Godot, optionally installs the headroom token-compression proxy, and creates a `swarm-controller` launcher command (`start`, `update`, `config`).
 
 Then:
 
 ```bash
-shrimphub start
+swarm-controller start
 ```
 
 Open **http://localhost:5001**
@@ -74,12 +79,12 @@ python swarm_runner.py api
 
 ## Starting and Stopping (macOS)
 
-Four scripts handle server lifecycle. Run them from the repo root.
+These scripts handle server lifecycle. Run them from the repo root.
 
 | Script | What it does |
 |--------|--------------|
-| `./launch.sh` | Start swarm + VLM server, wait for the API to respond, open `http://localhost:5001` in your browser |
-| `./shutdown.sh` | Stop both servers cleanly |
+| `./launch.sh` | Start the swarm, the VLM server, the headroom proxies (if installed) and shrimp-router (cloned to `~/workspace/shrimp-router` if missing), wait for the API to respond, open `http://localhost:5001` |
+| `./shutdown.sh` | Stop the swarm, VLM server, headroom proxies and shrimp-router |
 | `./start.sh` | Start swarm only (background, PID-tracked, logs to `data/swarm.log`) |
 | `./stop.sh` | Stop swarm only |
 | `./start-vlm.sh` | Start the local mlx-vlm vision server on port 8080 (waits up to 30s for ready) |
@@ -88,7 +93,7 @@ Four scripts handle server lifecycle. Run them from the repo root.
 **Finder shortcuts:** `Swarm Launch.command` and `Swarm Shutdown.command` in the repo root are double-clickable macOS launcher files. Drop them in the Dock or on the Desktop. The first time you run them, macOS will ask for permission to open in Terminal.
 
 **Logs:**
-- Swarm: `data/swarm.log`
+- Swarm: `data/swarm.log` (`launch.sh` renames the previous one to `data/swarm.log.<timestamp>`)
 - VLM server: `data/vlm.log`
 - Per-agent: `data/agent_<id>.log`
 
@@ -195,6 +200,10 @@ PY
 
 Add the output plus `"login_required": true` and `"login_username": "admin"` to `config.json`.
 
+**Agents and the API.** Agents run on the same host, so each one gets a per-spawn token (`SWARM_AGENT_TOKEN`) that limits its API calls to its own project and revokes when it finishes. Requests without a token are treated as the operator. Set `"agent_api_enforcement": "strict"` to require an operator token (`operator_token`, sent as `X-Swarm-Operator-Token`) or a login session for every mutating request.
+
+**Sandbox (macOS).** `"sandbox_agents": true` runs each agent under the seatbelt profile in `sandbox/agent.sb`: no access to `~/.ssh`, `~/.aws` or the keychain, no writes outside the agent's own project, its worktree and scratch/cache directories, and no outbound connections on ports 80/443 (models are reached through local proxies). Pushes to the remote then go through the controller (`push_after_merge`, on by default).
+
 ## LLM Providers
 
 | Provider | Format | Env var | Default model |
@@ -227,7 +236,7 @@ Register a custom provider at runtime via `POST /api/provider`:
 }
 ```
 
-`format` is one of `anthropic`, `anthropic_native`, or `openai`.
+`format` is one of `anthropic`, `anthropic_native`, or `openai`. A `local` entry (OpenAI format, `http://localhost:10098/v1`) is included as a template for a local server; set its `base_url` and `model`. Fallback providers, per-phase routing and the quota cutover are in [docs/llm-providers.md](docs/llm-providers.md).
 
 ## Task Types
 
@@ -344,7 +353,7 @@ python3 tools/shrimp-agent.py "add a high score screen"
 python3 tools/shrimp-agent.py --provider claude --dir ~/workspace/my-game
 ```
 
-REPL commands: `/clear`, `/provider`, `/exit`. Pairs well with a mobile SSH terminal for on-the-go use.
+REPL commands: `/clear`, `/help`, `/exit`. The provider defaults to `--provider`, then `SWARM_PROVIDER`, then `llm_provider` in `config.json`. Pairs well with a mobile SSH terminal for on-the-go use.
 
 ### `swarm-code` — swarm API CLI
 
@@ -376,10 +385,10 @@ python3 tools/swarm-code.py --status
 
 | Flag | Description |
 |------|-------------|
-| `--type` | Task type: `feature`, `bug`, `refactor`, `polish`, `qa`, `research`, `plan` (default: `feature`) |
+| `--type` | Task type, e.g. `feature`, `bug`, `refactor`, `polish`, `qa`, `research`, `plan` (default: `feature`) |
 | `--priority` | Task priority integer (default: 80 for bug, 50 for everything else) |
 | `--wait` | Block until the task completes; stream agent log while running |
-| `--chat [project]` | Start interactive chat REPL; omit project for global swarm scope |
+| `--chat` | Start interactive chat REPL; add a project name for project scope, omit it for global scope |
 | `--watch <id>` | Stream a running agent's log by agent ID |
 | `--status` | Print swarm health, active agents, and task counts |
 
@@ -388,6 +397,7 @@ python3 tools/swarm-code.py --status
 ```bash
 export SWARM_URL=http://my-server:5001   # default: http://localhost:5001
 export SWARM_TOKEN=my-token             # only needed if login_required: true
+export SWARM_OPERATOR_TOKEN=...         # only needed if agent_api_enforcement: "strict"
 ```
 
 **Scripting examples:**
@@ -411,8 +421,10 @@ done
 swarm_runner.py              thin entry point + generate_task_script()
 install.sh                   one-command installer
 plugins/                     agent profile plugin YAMLs (user-defined)
-prompts/                     Jinja2+YAML prompt templates per task type
+prompts/                     YAML prompt templates per task type ({{variable}} substitution)
 templates/godot/             canonical Godot support files (state_server, test_harness, GUT)
+templates/unreal/            UE 5.8 C++ starter + SwarmQA plugin
+sandbox/agent.sb             macOS seatbelt profile for sandboxed agents
 swarm/
   api.py                     Flask app factory, all route modules, monitor thread
   orchestrator.py            scheduling, agent fill, quota, dep violation checks
@@ -442,15 +454,16 @@ data/
 2. `generate_task_script()` builds a Python wrapper with embedded config, prompts, and plugin context
 3. Wrapper launched as a subprocess; imports `swarm.agent_runtime` and sets config vars
 4. `agent_runtime.main()` runs: call LLM → parse `[TOOL_CALL]` → `tool_dispatch.execute_tool()` → repeat (max 200 loops)
-5. On completion: diff captured, post-task validation runs, auto-QA/audit tasks spawned if threshold reached
+5. On completion: diff captured, post-task validation runs, auto-QA task spawned if the threshold is reached
 6. On failure: tiered retry context injected; on exhaustion: research feeder spawned per escalation policy
-7. Finished agent records pruned to `data/agent-history.jsonl`
+7. On `report_blocked`: nothing is merged, the worktree is kept, and the task waits with no attempt spent until an operator releases it (`POST /api/tasks/<id>/unblock`)
+8. Finished agent records pruned to `data/agent-history.jsonl`
 
 ### Validation
 
 Before an agent starts, `validation.capture_validation_baseline()` runs and records existing error signatures. After the agent finishes, only errors that are **new** (not in the baseline) count as failures. This prevents pre-existing environmental issues from cascading into false-positive bug tasks.
 
-Supported project types: Godot (GDScript parse + scene load + GUT tests), Unreal (editor-target C++ build), Python (py_compile + pytest), TypeScript (tsc), Swift (swiftc), Rust (cargo check), C# (mcs).
+Supported project types: Godot (GDScript parse + scene load + GUT tests), Unreal (editor-target C++ build), Python (py_compile + pytest), TypeScript/Node (`tsc --noEmit`, else `node --check`), Swift (swiftc), Unity and C# (mcs), Rust (cargo check), Go (go build), C/C++ (cmake or make). A `.swarm_validate` file in the project root (one shell command; exit code is the result) overrides detection.
 
 ## Godot QA Setup
 
@@ -500,12 +513,12 @@ Meta-agents run on a schedule and operate across the whole swarm rather than on 
 
 | Agent | Config key | What it does |
 |-------|-----------|--------------|
-| **Gardener** | `gardener_enabled` | Surveys all projects, detects cross-project failure patterns, creates fix tasks, maintains `data/SWARM_KNOWLEDGE.md` |
+| **Gardener** | `gardener_enabled` | Surveys all projects, detects cross-project failure patterns, creates fix tasks, writes `data/swarm_knowledge.jsonl` and `data/GARDENER_REPORT.md` |
 | **Librarian** | `librarian_enabled` | Reads agent failure histories, proposes targeted prompt edits as refactor tasks (or applies them directly if `librarian_autonomous_edits: true`) |
 | **Cartographer** | `cartographer_enabled` | Writes a narrative health map (`data/PROJECT_MAP.md`) every N hours; consumed by dashboard and other meta-agents |
 | **Archaeologist** | `archaeologist_enabled` | Detects stalled projects (no progress in 72h+), diagnoses root cause, creates an unblock task DAG |
 | **Scheduler** | `scheduler_enabled` | Creates periodic tasks for projects on a time-based schedule |
-| **Meta-auditor** | `meta_auditor_*` | Cross-project audit: flags systemic quality regressions and template drift |
+| **Meta-auditor** | `meta_auditor_enabled` | Cross-project audit every `meta_auditor_interval_days`: flags systemic quality regressions and template drift |
 
 Enable all at once with `"meta_mode_enabled": true` and the individual `*_enabled` keys. See [docs/meta-agents.md](docs/meta-agents.md) for full config reference.
 
@@ -522,24 +535,29 @@ Enable all at once with `"meta_mode_enabled": true` and the individual `*_enable
 }
 ```
 
-Agent tools: `mcp_list_tools(server)`, `mcp_call_tool(server, tool_name, args)`.
+Agent tools: `mcp_list_tools(server)`, `mcp_call_tool(server, tool, args)`.
 
 ## Testing
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
 
-pytest                                        # full suite (excludes dashboard)
+pytest                                        # full suite (about 3,300 tests; includes the dashboard tests below)
 pytest tests/test_api.py                      # API routes
 pytest tests/test_lifecycle.py                # real subprocess spawn/complete/kill
 pytest tests/test_fill_slots.py               # scheduling logic
 pytest tests/test_agent_runtime.py            # LLM loop + tools
 pytest tests/test_improvements.py             # robustness + escalation
 
-# Dashboard tests (requires one-time Playwright install):
+# Dashboard tests need a one-time Playwright browser install:
 playwright install chromium
 pytest tests/test_dashboard.py
+
+# Dashboard JS unit tests (vitest):
+npm install && npm test
 ```
+
+Three tests in `tests/test_guard_false_positives.py` fail when the checkout itself sits under a temp directory (`/tmp`, `$TMPDIR`): they need the checkout to count as outside scratch space. Run the suite from a normal checkout.
 
 ## Architecture Notes
 

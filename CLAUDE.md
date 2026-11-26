@@ -888,7 +888,9 @@ Each of `gardener`, `librarian`, `cartographer`, `archaeologist`, `scheduler` an
 
 ## Known Test Failures
 
-The four tests previously tracked here as open bugs (`test_closure_status.py::test_closure_status_green_when_required_gates_pass`, `test_closure_verification.py::test_resolve_godot_command_rewrites_legacy_gut`, `test_orchestrator.py::TestPostTaskValidation::test_main_scene_startup_script_error_fails_validation`, `test_script_generation.py::TestProjectTypeDetection::test_godot_path_is_embedded_in_generated_prompts`) are confirmed passing as of 2026-09-14 -- fixed at some point without this doc being updated. Full suite is green (1705 passed, 0 failed).
+The four tests previously tracked here as open bugs (`test_closure_status.py::test_closure_status_green_when_required_gates_pass`, `test_closure_verification.py::test_resolve_godot_command_rewrites_legacy_gut`, `test_orchestrator.py::TestPostTaskValidation::test_main_scene_startup_script_error_fails_validation`, `test_script_generation.py::TestProjectTypeDetection::test_godot_path_is_embedded_in_generated_prompts`) are confirmed passing as of 2026-09-14 -- fixed at some point without this doc being updated. The suite was green then at 1705 tests; it has since grown to about 3,340 (`pytest --collect-only -q`, 2026-11-26).
+
+Three tests in `tests/test_guard_false_positives.py` fail when the checkout itself sits under a temp directory (a worktree in `/tmp` or `$TMPDIR`, for example): `test_escape_targets_are_not_temp_paths` and the two `test_shell_blocked` cases that write to `<checkout>/validate_godot.py`. They use the real controller checkout as the "not scratch space" escape target, and the path guard trusts temp paths as scratch. Run the suite from a checkout outside temp directories; these are not product bugs.
 
 These two are network-flaky and allowed to fail in CI:
 - `test_web_search_fetch.py::TestWebSearch::test_web_search_returns_false_on_network_error_without_raising`
