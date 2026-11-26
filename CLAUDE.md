@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Swarm Controller is a modular agent orchestration system. It spawns LLM-powered subprocesses to build, refactor, and maintain multiple code projects (Godot, Python, TypeScript, Swift/iOS, Unity, Rust, Go, C++, C#). Key properties:
 
 - SQLite-backed state (WAL mode, thread-safe)
-- Multiple LLM providers: Minimax, Claude, OpenRouter, Kimi, custom
+- Multiple LLM providers: Minimax, Claude, OpenRouter, Kimi, a local OpenAI-compatible example, custom
 - Automatic task retry with failure context fed back into prompts
 - Research feeder escalation: on attempt exhaustion a research task is spawned, feeds diagnosis back into the original task (no reparenting -- original task stays the dep-graph node)
 - Dependency self-healing: chains unblock when pruned-failed deps are detected
@@ -15,16 +15,16 @@ Swarm Controller is a modular agent orchestration system. It spawns LLM-powered 
 - Real-time log streaming via SSE, per-project health metrics
 - Loop stall detection: injects a redirect prompt when the same tool call repeats 3× identically
 - Token tracking: input/output tokens recorded per agent, visible in dashboard
-- Auto-QA: Godot projects automatically receive a QA task every 8 completions
+- Auto-QA: game projects (Godot or Unreal) automatically receive an art pass → polish → QA chain every 10 completions, or when their queue runs out of non-QA work
 - Auto-audit: cross-project auditing handled by the meta-auditor meta-agent (`api_meta_auditor.py`); per-project `audit` tasks can be created manually or by the Gardener
 - Auto-replan: per-project opt-in toggle that spawns `project_plan` when a project's task queue empties
-- Context compaction: long agent conversations are summarised mid-run to reduce token usage; threshold is dynamic based on provider context window (default ~120k for 200k-window providers)
-- Jitter: random 0.5-3 s sleep before every LLM call to spread RPM load
+- Context compaction: long agent conversations are summarised mid-run to reduce token usage; threshold is dynamic based on provider context window and max output tokens (~159k for MiniMax's 200k window)
+- Jitter: random 1-6 s sleep before every LLM call to spread RPM load (`LLM_JITTER_MIN` / `LLM_JITTER_MAX`)
 - Project registry persistence: all managed projects are registered on startup so they always appear in the dashboard
 - QA cycle cap: QA agents stop requeuing themselves after `qa_max_cycles` (default 3, configurable); prevents infinite QA loops
 - Dep violation checker: monitor kills any agent whose task has unmet dependencies (catches both in-memory and DB-tracked agents after restart)
 - Worktree `.godot` cache seeding: new worktrees copy the `.godot/` directory from the main project so Godot class_name resolution works correctly during validation
-- Integrity diagnostics: real-time task authority validation, orphan detection, live repair in dashboard
+- Integrity diagnostics: on-demand dependency-graph and task-ownership report (missing deps, cycles, orphaned agents, dead blockers, stale heads) with opt-in repair, shown in the dashboard
 - Unified Chat: first-class co-pilot (`/api/unified-chat`) -- scope-aware (global or project), persistent sessions, two-tier memory injection, session compaction, emergency stop, and catastrophic action prevention
 - Project Creation Wizard: chat-based new project scaffolding (`/api/wizard/plan`, `/api/wizard/create`)
 - RAG backend: optional ChromaDB vector search for agent code context
@@ -325,10 +325,13 @@ A task that fails its first attempt is not a failure -- it is the first pass of 
 Task resets to `pending` with `metadata.last_failure` set. Prompt context is tiered by attempt number:
 - Attempt 1: description only (clean first try)
 - Attempt 2: description + `last_failure` excerpt
-- Attempt 3+: description + `last_failure` + git diff of what changed last attempt + directive to try a fundamentally different approach
+- Attempt 3+: description + `last_failure` + `git diff HEAD~1 --stat` and the last 5 commits + directive to try a fundamentally different approach
+- After a research feeder: description + `metadata.research_context` (replaces the tiers above)
 
-#### Exhaustion → research feeder (bug/feature/refactor)
-When attempts are exhausted for implementation task types (`on_exhaust: "research"` in escalation policy):
+The tiers are built in `generate_task_script()` (`swarm_runner.py`) from `metadata.failure_attempt`.
+
+#### Exhaustion → research feeder (bug/feature/refactor/integration/playthrough_bot)
+When attempts are exhausted for implementation task types (`on_exhaust: "research"` in escalation policy; `_spawn_research_feeder()` in `swarm/agent_recovery.py`):
 1. A **research feeder task** is spawned (`type: "research"`, `metadata.feeds_into_task_id=<original_id>`)
 2. The **original task** is reset to `pending` (attempts=0), with the research task added as a temporary dependency
 3. **Dependents never move** -- the original task stays the authoritative dep-graph node. No reparenting.
@@ -337,8 +340,13 @@ When attempts are exhausted for implementation task types (`on_exhaust: "researc
 
 Dedupe guard: only one pending/in_progress research feeder per original task ID. `attempt_history` in metadata accumulates across all resets so agents can see the full failure chain.
 
+Cycle cap: one task gets at most `MAX_RESEARCH_FEEDER_CYCLES` (3, `swarm/constants.py`) feeders. Past the cap no feeder is spawned and the task is flagged `needs_human_review`. A research feeder that itself exhausts its attempts is `cancelled`, and its partial output is still applied to the original task with `needs_human_review` set.
+
+#### Exhaustion → soft gate (art_pass/polish)
+`art_pass` and `polish` have `on_exhaust: "research"` in the table, but `_handle_task_failure()` checks `_SOFT_QUALITY_GATE_TYPES` first: an exhausted art or polish pass is marked `completed` with `soft_gate_failed`, `quality_gate_incomplete` and `needs_human_review` in its metadata, and each live dependent gets a warning to inspect visual/UX quality. The chain keeps moving instead of stalling behind a qualitative gate.
+
 #### Exhaustion → cancel (QA/research/plan types)
-Task types with `on_exhaust: "cancel"` in escalation policy (qa, harness_qa, hybrid_qa, scenario_qa, research, plan, project_plan, art_pass, audit) simply stay `failed` -- no feeder spawned. QA agents use their own `requeue_self()` mechanism.
+Task types with `on_exhaust: "cancel"` in escalation policy (qa, harness_qa, hybrid_qa, scenario_qa, research, plan, project_plan, audit; also any type not in the table) are set to `cancelled` -- no feeder spawned. If live (pending/in_progress) tasks still depend on the exhausted task, `_spawn_review_task()` first creates a continuity task so the cancelled node does not strand them (`metadata.cancel_reason = "exhausted_with_dependents"`). QA agents use their own `requeue_self()` mechanism (`swarm/qa_tools.py`).
 
 #### A failure that comes back (task history)
 A QA bug that is "fixed", completed and then filed again is a new task, so the retry tiers above never see it: each agent starts from the description alone and repeats the last one's fix (Switchyard, 2026-11-17: a harness artefact was "fixed" in the game three times). `swarm/task_history.py` carries the history across tasks:
@@ -354,7 +362,7 @@ A QA bug that is "fixed", completed and then filed again is a new task, so the r
 A playthrough bot that keeps failing may be facing an unwinnable game (`swarm/balance_check.py`). Each bot run is logged as a `PLAYTHROUGH_RUN:` line; at finish every bot-chain agent's best run goes to `data/playthrough_progress.jsonl` (chain = the `playthrough-auto-*` root, followed through retries, continuations and legacy recovery). When 3 agents in a row set no new high-water mark, a `balance-check-*` bug task (`prompts/common/balance_check.md`) is inserted before the bot's next node: it models the game's best case in `tools/balance_sim.py`, and if a perfect player cannot win with margin it retunes one or two numbers itself (no mechanic changes; GAME_DESIGN.md gets a dated "Balance decisions" entry). Its `BALANCE_REPORT.md` becomes the bot's `research_context`. Auto-spawned bots get one check up front unless the project already has a report. Cap: 2 checks per chain.
 
 #### Escalation policy
-Defined in `swarm/agent_recovery.py:_DEFAULT_ESCALATION_POLICY` and overridable per-type in `config.json` under `escalation_policy`:
+Defined in `swarm/agent_recovery.py:_DEFAULT_ESCALATION_POLICY` and overridable per-type in `config.json` under `escalation_policy`. Defaults come from `swarm/constants.py`: `max_attempts` 3 (`DEFAULT_MAX_ATTEMPTS`) for bug, feature, refactor, integration, polish, art_pass and playthrough_bot, all `on_exhaust: "research"` with `research_max_attempts` 2; `max_attempts` 2 (`DEFAULT_MAX_ATTEMPTS_QA`) for qa, harness_qa, hybrid_qa, scenario_qa, audit, research, plan and project_plan, all `on_exhaust: "cancel"`. A type missing from the table gets `{"max_attempts": 3, "on_exhaust": "cancel"}`. Example override:
 ```json
 {
   "escalation_policy": {
@@ -370,11 +378,11 @@ Before an agent starts (at worktree creation), `capture_validation_baseline()` r
 This eliminates false-positive validation cascades caused by environmental issues (e.g. missing `class_name` declarations, removed Godot 4 properties) that pre-date the agent's work.
 
 #### What is NOT used anymore
-- `_spawn_review_task()` / recovery task creation for bug/feature/refactor types (replaced by research feeder)
-- Dep reparenting on exhaustion (dependents stay on original task)
-- `is_recovery_task` flag (legacy only -- pre-feeder recovery tasks already in DB still run to completion via `_spawn_terminal_recovery_continuation`)
+- `_spawn_review_task()` / recovery task creation as the exhaustion path for bug/feature/refactor types (replaced by research feeder)
+- Dep reparenting on exhaustion of those types (dependents stay on original task)
+- `is_recovery_task` flag on new tasks (legacy only)
 
-Legacy: `_spawn_review_task()` is still present for the terminal continuation path of `is_recovery_task` rows already in the DB. It will be removed once the DB has no active legacy recovery tasks.
+`_spawn_review_task()` itself is still live in three places: the continuity task for an exhausted cancel-type task that has live dependents (above), the deep-chain hard stop in `_spawn_validation_bug_task()` (see below), and the fallback in `_handle_task_failure()` for an `on_exhaust` value it does not know. Legacy `is_recovery_task` rows already in the DB are handled in `_handle_task_failure()`: an exhausted legacy recovery `bug` goes to a research feeder; any other legacy recovery type gets a terminal continuation (`_spawn_terminal_recovery_continuation`).
 
 - `_get_next_task()` treats a dep as "met" if its status is `completed` in the tasks table, OR if it is entirely absent from the tasks table (escape hatch for manually deleted tasks). Failed and cancelled tasks block their dependents
 
@@ -386,13 +394,18 @@ Lock conflicts also serialize via continuation nodes -- the second agent creates
 
 ### Validation bug task reparenting
 
-`_spawn_validation_bug_task()` similarly reparents all tasks that depended on the original completed task to depend on the new validation bug task. The original task is marked `completed` (not retried) so the chain is correctly: original → validation_bug → dependents.
+`_spawn_validation_bug_task()` (`swarm/validation.py`) similarly reparents all tasks that depended on the original completed task to depend on the new validation bug task (`bug-<original id>`). The original task is marked `completed` (not retried) so the chain is correctly: original → validation_bug → dependents. Lock-conflict continuations of the original are re-gated on the bug task too.
+
+- Priority decays with nesting: 100 for a first-level bug, minus 5 per further `bug-` level, never below 70.
+- A pending/in-progress bug in the same project with the same normalised error signatures suppresses a new one.
+- Deep-chain hard stop: at 4 nested `bug-` levels or `cascade_count >= 6`, no bug task is created; the original is marked failed with its attempts exhausted and `_spawn_review_task()` creates a recovery task.
+- When validation fails in the worktree but the main checkout validates clean, the error is treated as stale: the task is marked completed and no bug task is spawned.
 
 **Important**: when updating an existing validation bug task, use `db.task_update()` (not `db.task_upsert()`) to avoid wiping dependencies that were set externally.
 
 ### Dependency violation checker
 
-`orchestrator.check_dep_violations()` is called by the monitor thread before `check_agent_status()`. It kills and resets to `pending` any agent whose task has unmet dependencies. Checks two sources:
+`orchestrator.check_dep_violations()` (defined in `swarm/agent_lifecycle.py`, re-exported by the orchestrator) is called by the monitor thread before `check_agent_status()`. It kills and resets to `pending` any agent whose task has unmet dependencies. A dependency is unmet when it is still in the tasks table and not `completed`; completed IDs are backfilled first so a task that has just finished is not mistaken for unmet. Checks two sources:
 1. `_active_handles` -- in-memory handles for agents spawned in the current server session
 2. `db.agent_get_active()` -- DB-tracked agents (survive server restarts as separate PIDs)
 
@@ -402,7 +415,7 @@ This catches the "two agents running the same chain" scenario that can arise aft
 
 Godot requires `.godot/global_script_class_cache.cfg` to resolve `class_name` types. This file is gitignored, so fresh worktrees don't have it -- causing validation runs to fail with "Could not find type X", spawning false-positive bug tasks.
 
-Fix: `_create_worktree()` and `_post_task_validation_in_worktree()` both copy `.godot/` from the main project path into the worktree if it exists and isn't already there.
+Fix: `_create_worktree()` (`swarm/worktree.py`) and `_post_task_validation_in_worktree()` (`swarm/validation.py`) both copy `.godot/` from the main project path into the worktree if it exists and isn't already there. If there is still no `.godot/`, validation runs `godot --headless --import` once to build it.
 
 ### Binary assets: sync before edit
 
@@ -412,27 +425,30 @@ Known gap: locks are released when the agent exits, before its branch is validat
 
 ### Integrity diagnostics
 
-`swarm/integrity.py` provides real-time task authority validation. The monitor thread periodically checks:
-- Tasks running without an active agent (orphaned)
-- Agents running tasks with unmet dependencies
-- Controller state ownership violations
+`GET /api/dependencies/integrity` (`swarm/api_deps.py`, using the shared predicates in `swarm/integrity.py`) builds the report on request; the monitor thread does not run it. Optional `?project=` scopes it. It reports:
+- Self-dependencies, dependencies missing from the tasks table, and cycle nodes among active tasks
+- Orphaned agents: an active agent whose task is missing, or whose task names a different agent (`ownership_mismatch`)
+- Stale or missing project heads, stale sprint plans, recursive recovery chains, and dead blockers (active tasks whose every unfinished dependency is failed, cancelled or missing, with the continuation that could replace each one when it exists)
+- With `?include_history=true`, a sample of missing dependencies in historical tasks
 
-Results are surfaced in the dashboard and via `GET /api/dependencies/integrity`. Repair actions are available via `POST /api/dependencies/integrity`.
+Repair runs only with `?repair=true` (GET or POST): it reconciles stale file locks, drops missing and cancelled dependency edges, and points a pending dead-blocked task at the continuations it can use; a task with no continuation for any of its dependencies is cancelled. The dashboard shows it in the deps integrity panel (`dashboard_deps_integrity.js`).
+
+Separately, the monitor runs a ghost-dependency sweep every 20 cycles (`_sweep_ghost_deps` in `swarm/api.py`), removing edges from unfinished tasks to IDs that are in neither the tasks table nor the completed-ID record.
 
 ## Meta-agents
 
-Meta-agents are background agents that maintain and improve the swarm itself. They run on a schedule or are triggered by events, and are distinct from task agents (which work on game projects).
+Meta-agents are background agents that maintain and improve the swarm itself. They run on a schedule or are triggered by events, and are distinct from task agents (which work on game projects). Each run is an ordinary task on the `swarm-controller` project (types `gardener`, `librarian`, `cartographer`, `archaeologist`, `meta_scheduler`, `meta_auditor`), chained to that project's HEAD.
 
 | Agent | Route module | What it does | Config keys |
 |-------|-------------|--------------|-------------|
-| **Gardener** | `api_gardener.py` | Surveys all active projects, prunes stale tasks, creates missing scaffolding | `gardener_enabled`, `gardener_max_tasks_per_run`, `gardener_skip_projects` |
-| **Librarian** | `api_librarian.py` | Audits and updates prompt YAML files based on agent failure patterns | `librarian_enabled`, `librarian_trigger_interval`, `librarian_max_prompt_tasks`, `librarian_autonomous_edits` |
-| **Cartographer** | `api_cartographer.py` | Maps project knowledge: writes `PROJECT_MAP.md` and updates `data/swarm_knowledge.jsonl` | `cartographer_enabled`, `cartographer_interval_hours` |
-| **Archaeologist** | `api_archaeologist.py` | Diagnoses stalled projects (no progress in N hours), creates unblock tasks | `archaeologist_enabled`, `archaeologist_stall_threshold_hours`, `archaeologist_max_concurrent` |
-| **Scheduler** | `api_scheduler.py` | Periodically creates tasks for projects on a time-based schedule | `scheduler_enabled` |
-| **Meta-auditor** | `api_meta_auditor.py` | Cross-project audit: flags systemic quality regressions | `meta_auditor_*` flags |
+| **Gardener** | `api_gardener.py` | Surveys all active projects for cross-project failure patterns and creates targeted fix tasks; writes `data/swarm_knowledge.jsonl` and `data/GARDENER_REPORT.md`. Runs every `gardener_schedule` seconds (default 6 h) and when the swarm goes idle | `gardener_enabled`, `gardener_schedule`, `gardener_max_tasks_per_run`, `gardener_skip_projects` |
+| **Librarian** | `api_librarian.py` | Groups recent failures by task type, finds instruction gaps in `prompts/*.yaml` and creates up to `librarian_max_prompt_tasks` refactor tasks describing prompt edits (or edits and commits them itself when `librarian_autonomous_edits` is on); writes `data/LIBRARIAN_REPORT.md`. Fires every `librarian_trigger_interval` completions (default 50) | `librarian_enabled`, `librarian_trigger_interval`, `librarian_max_prompt_tasks`, `librarian_autonomous_edits` |
+| **Cartographer** | `api_cartographer.py` | Read-only survey of managed projects: writes `PROJECT_MAP.md` and `SWARM_SUMMARY.json` to the data directory, cross-referencing `data/swarm_knowledge.jsonl` | `cartographer_enabled`, `cartographer_interval_hours` (default 2) |
+| **Archaeologist** | `api_archaeologist.py` | Diagnoses a stalled project (no completion in `archaeologist_stall_threshold_hours`, default 72; or every task failed/cancelled with an empty queue; or a recovery chain past 5 failed attempts), writes `ARCHAEOLOGY_REPORT.md` in the project and creates a recovery task DAG. Only checks when no agents are running | `archaeologist_enabled`, `archaeologist_stall_threshold_hours`, `archaeologist_max_concurrent` (default 2) |
+| **Scheduler** | `api_scheduler.py` | Capacity manager: every `scheduler_interval_minutes` (default 15) reads agents, quota, tasks and metrics, and may adjust `max_active_agents`, pause/unpause projects or set `run_after` on expensive task types. Never kills agents or pauses every project. Logs to `data/SCHEDULER_LOG.md` | `scheduler_enabled`, `scheduler_interval_minutes`, `scheduler_off_peak_hours`, `scheduler_allow_pause`, `scheduler_allow_agent_ceiling_adjust` |
+| **Meta-auditor** | `api_meta_auditor.py` | Surveys managed Godot projects for systemic issues (template drift in `state_server.gd`/`test_harness.gd`, missing StateServer registration, GUT without tests, structural anti-patterns), creates up to 20 fix tasks chained by project, writes `data/AUDIT_REPORT.md` | `meta_auditor_enabled`, `meta_auditor_interval_days` (default 7), `meta_auditor_max_tasks` |
 
-`meta_mode_enabled` (global flag) gates whether the orchestrator runs meta-agent checks. All meta-agents are **off by default** -- enable individually in `config.json`.
+`meta_mode_enabled` (global flag, `orchestrator.META_MODE_ENABLED`, toggled with `POST /api/meta-mode`) gates whether the orchestrator runs meta-agent checks: with it off, no meta-agent fires regardless of its own flag. All meta-agents are **off by default** -- enable individually in `config.json`.
 
 ## Closure system
 
@@ -441,21 +457,24 @@ Meta-agents are background agents that maintain and improve the swarm itself. Th
 | Module | Purpose |
 |--------|---------|
 | `closure/specs.py` | Per-project closure spec (what "done" looks like) |
-| `closure/proposals.py` | Closure proposals submitted by agents or manually |
+| `closure/proposals.py` | Heuristic closure-spec proposals for new and existing projects |
 | `closure/runs.py` | Verification run state machine |
 | `closure/regressions.py` | Regression tracking across runs |
 | `closure/verification.py` | Runs validation checks against closure spec |
 | `closure/status.py` | Computes `closure_status` for each project |
 | `closure/repair_planning.py` | Creates repair tasks for failed checks |
-| `closure/documents.py` | Closure report generation |
-| `closure/project_seeds.py` | Seeds initial closure specs for new projects |
+| `closure/documents.py` | Renders and syncs the repo-local closure contract documents |
+| `closure/project_seeds.py` | Representative closure seeds for rollout and manual application |
+| `closure/escalation.py` | Bounded evidence bundle for a stalled project (`build_stalled_project_bundle`) |
 
-**Scheduling effects:** `swarm/project_graph_policy.py` reads `closure_status` before allowing new tasks to be created for a project:
-- `frozen` -- no new tasks until closure is achieved
-- `stalled` -- Archaeologist triggered; block lifted when unblock task completes
-- `open` -- normal operation
+**Statuses** (`derive_closure_status()` in `closure/status.py`): `green` (verification seen and boot, tests, smoke, critical flows and regression limit all pass), `yellow` (default: nothing failing yet, not all proven), `red` (boot, smoke or critical flows failing), `frozen` (red, and the spec has `feature_freeze_on_red` in `stabilize` or `ship` mode), `stalled` (`stall_count` at the spec's `stall_threshold` with open regressions).
 
-`phase_gate` is a task type that blocks downstream work until a verification run passes. This is the mechanism used to enforce "fix all QA bugs before proceeding to next feature phase."
+**Scheduling effects** (task selection in `swarm/orchestrator.py`, not task creation):
+- In a `frozen` or `stalled` project with open regressions, ready `feature`/`polish`/`refactor` tasks are passed over while any other ready task exists (`_is_expansion_blocked`). Tasks marked `is_recovery_task` or `is_closure_repair_task` are exempt. If every ready task is blocked, `_get_next_task()` still returns the top one, but `fill_slots()` does not spawn it when the project has no pending non-expansion task: it starts a closure verification run for the project instead, so QA/triage can clear the gate.
+- In a `yellow`/`red`/`frozen`/`stalled` project with open regressions, repair tasks (`bug`, `triage`, closure repair) sort before other tasks and expansion tasks sort last.
+- When `fill_slots()` spawns nothing, no agent is running and quota allows, managed unpaused projects that were never verified or are not yet `green` with zero regressions get a closure verification run in the background (`_run_idle_closure_verification_cycle` → `_start_closure_verification`).
+
+`phase_gate` is a task type that pauses the graph: the scheduler never runs it, so everything behind it waits until an operator releases it with `POST /api/projects/<name>/phase-gates/<gate_id>/release` (which marks it completed). Gates are created by `POST /api/projects/<name>/append-phase` with `phase_gate: true`; `POST /api/tasks/<gate_id>/insert-before-gate` adds work in front of a pending gate. This is the mechanism used to enforce "fix all QA bugs before proceeding to next feature phase."
 
 ## Configuration
 
@@ -617,12 +636,15 @@ An unknown or revoked token is always 403. Requests without a token are operator
 
 Built-in providers in `swarm/provider_utils.py`:
 
-| Name | Format | Env var | Model |
-|------|--------|---------|-------|
-| `minimax` | `anthropic` (Bearer) | `MINIMAX_API_KEY` | MiniMax-M3.1-Flash |
-| `claude` | `anthropic_native` (x-api-key) | `ANTHROPIC_API_KEY` | claude-sonnet-4-6 |
-| `openrouter` | `openai` | `OPENROUTER_API_KEY` | claude-3.5-sonnet |
-| `kimi` | `anthropic` (Bearer) | `KIMI_API_KEY` | k2p5 |
+| Name | Format | Env var | Model | `max_tokens` |
+|------|--------|---------|-------|--------------|
+| `minimax` | `anthropic` (Bearer) | `MINIMAX_API_KEY` | MiniMax-M3.1-Flash (`context_window` 200000, `thinking_budget` 0) | 32768 |
+| `claude` | `anthropic_native` (x-api-key) | `ANTHROPIC_API_KEY` | claude-sonnet-4-6 | 8096 |
+| `openrouter` | `openai` | `OPENROUTER_API_KEY` | anthropic/claude-3.5-sonnet | 8096 |
+| `kimi` | `anthropic` (Bearer) | `KIMI_API_KEY` | k2p5 | 32768 |
+| `local` | `openai` | none | `your-local-model` placeholder at `http://localhost:10098/v1`; replace with your own server | 32768 |
+
+A provider without `context_window` is treated as 120000 tokens when the compaction threshold is computed (`swarm/runtime_config.py::_get_provider_runtime_limits`).
 
 `format` values:
 - `anthropic` -- `Authorization: Bearer`, `/messages` endpoint, Anthropic body
@@ -676,11 +698,18 @@ On failure: if `attempts < max_attempts`, task resets to `pending` with `metadat
 |------|-------------|
 | `data/swarm.db` | Primary SQLite DB (tasks, projects, agents tables) |
 | `data/agent-history.jsonl` | Archived agents (pruned from DB after completion) |
-| `data/task-history.jsonl` | Write-only export log of completed/failed tasks (not source of truth -- the tasks table is the canonical record; JSONL is a fallback for pre-migration data only) |
+| `data/task-history.jsonl` | Legacy export of completed/failed tasks. No longer written (`prune_history` keeps finished tasks in the tasks table, the canonical record); still read as a fallback for pre-migration data (project repair, dependency/history endpoints) |
 | `data/agent_<id>.log` | Per-agent stdout/stderr |
 | `data/agent_<id>.py` | Generated wrapper script (deleted on completion) |
+| `data/agent_<id>.exit` | Exit code written by the agent runtime; read and deleted at finish (preferred over the process exit code) |
 | `data/controller_issues.jsonl` | What agents tell the operator, append-only: suspected controller bugs (`report_controller_issue`, `kind` `controller`), blocked reports (`report_blocked`, `kind` `blocked`) and their releases (`unblocked`) |
 | `data/agent_<task_id>_tokens.json` | Transient token counts written by agent, read by orchestrator on finish |
+| `data/playthrough_progress.jsonl` | Best playthrough-bot run per agent, per bot chain (balance check ledger, `swarm/balance_check.py`) |
+| `data/unreal_timings.jsonl` | Where Unreal tasks spend time (`swarm/unreal_timing.py`; read by `GET /api/unreal-timings`) |
+| `data/chat_sessions/<scope>/<id>.jsonl` | Unified chat sessions (`_global` or a project name), 7-day TTL |
+| `data/SWARM_KNOWLEDGE.md`, `data/project_knowledge/<project>.md`, `data/gardener_patterns.md` | Unified chat memory: swarm-level and project-level (chat-written) and the Gardener's patterns view |
+| `data/swarm_knowledge.jsonl` | Gardener pattern store (`swarm/gardener_knowledge.py`) |
+| `data/GARDENER_REPORT.md`, `LIBRARIAN_REPORT.md`, `AUDIT_REPORT.md`, `SCHEDULER_LOG.md`, `PROJECT_MAP.md`, `SWARM_SUMMARY.json` | Meta-agent outputs |
 
 SQLite schema evolution: `swarm/db.py:_evolve_schema()` adds new columns to existing DBs via `ALTER TABLE` on startup -- safe to run on any DB version.
 
@@ -911,36 +940,49 @@ These two are network-flaky and allowed to fail in CI:
 
 ## Post-task Validation
 
-After a successful run, `_post_task_validation_in_worktree()` runs in the agent's finish thread, not the monitor thread. Idle-project closure verification also runs in a background thread (`orchestrator._start_closure_verification`, one run per project at a time), so slow checks -- GUT tests, Unreal builds -- never stall spawning. GUT tests only run when `addons/gut/` exists AND has a complete install (checked via `_gut_installation_complete()` -- requires `gut_loader.gd`):
+After a successful run, `_post_task_validation_in_worktree()` (`swarm/validation.py`) runs in the agent's finish thread, not the monitor thread. Idle-project closure verification also runs in a background thread (`orchestrator._start_closure_verification`, one run per project at a time), so slow checks -- GUT tests, Unreal builds -- never stall spawning. GUT tests only run when `addons/gut/` has a complete install (`swarm/godot_bootstrap.py::_gut_installation_complete()` -- requires `gut_cmdln.gd`, `plugin.cfg` and `gut_loader.gd`) AND a `test/` or `tests/` directory exists.
 
-Project type is auto-detected by `_detect_project_type()` in `validation.py` from file signatures:
+Project type is auto-detected by `_detect_type()`, a helper inside `_post_task_validation_in_worktree()`, checked in this order (the Godot/Unreal/Python/TypeScript rules come from `swarm/project_kind.py`, shared with prompt selection):
 
 | Type | Detection | Validation |
 |------|-----------|------------|
-| `godot` | `project.godot` | `godot --headless --script res://check_scripts.gd`; GUT tests if `addons/gut/` present |
-| `python` | `*.py` / `pyproject.toml` / `requirements.txt` | `python -m py_compile *.py`; pytest if `.venv/bin/pytest` exists |
-| `swift` | `Package.swift` or `*.xcodeproj` | `swiftc -parse` on all `.swift` files |
-| `unity` | `Assets/` + `ProjectSettings/` | `mcs` (Unity bundled or system) on all `.cs` files |
-| `rust` | `Cargo.toml` | `cargo check` |
-| `csharp` | `*.csproj` / `*.sln` | `mcs` on all `.cs` files |
-| `typescript` | `package.json` + `*.ts` | `tsc --noEmit` |
+| `custom` | `.swarm_validate` in the root (always wins) | runs its one-line shell command; exit code is the result |
+| `godot` | `project.godot` | `godot --headless --import` if `.godot/` is missing; then temporary validator scripts run with `--headless --script ... --quit`: load every `.gd` (`_swarm_check.gd`), load scenes (`_swarm_scene_check.gd`), and, when `run/main_scene` is set, instantiate the main scene (`_swarm_main_check.gd`) and run an `--editor --quit` startup check; then GUT (`addons/gut/gut_cmdln.gd -gdir=res://test[s] -gexit`) |
+| `unreal` | a `*.uproject` in the root | builds the editor target with UnrealBuildTool (`_validate_unreal`); Blueprint-only projects are skipped |
+| `python` | `requirements.txt` / `pyproject.toml` / `setup.py` / `setup.cfg`, or `*.py` in root, `src/` or `tests/` (never for Godot/Unreal) | pytest from the project's own `.venv` when `tests/` or `test/` exists (tests without a local pytest is a failure); otherwise `python -m py_compile` on `*.py` and `src/*.py` |
+| `swift` | `Package.swift`, `*.xcodeproj` or `*.xcworkspace` | `swiftc -parse` on all `.swift` files |
+| `unity` | `ProjectSettings/ProjectVersion.txt` | `mcs --parse` (Unity bundled or system) on up to 200 `.cs` files |
+| `node` | `package.json` | `tsc --noEmit` (local `node_modules/.bin/tsc` first) when `tsconfig.json` exists, else `node --check` on the `main`/`module` entry |
+| `rust` | `Cargo.toml` | `cargo check --quiet` |
+| `go` | `go.mod` | `go build ./...` |
+| `csharp` | `*.csproj` / `*.sln` | `dotnet build` on the solution (or first project) |
+| `cpp` | `CMakeLists.txt`, `*.vcxproj` or `Makefile` | `cmake --build build` (or `cmake -S . -B build` if not configured), `make -n`, or `dotnet build` on the `.vcxproj` |
+
+A missing toolchain (no `swiftc`, `tsc`, `dotnet`, ...) is logged and the check is skipped, not failed. A project that matches nothing is `unknown` and gets no check.
 
 Agents use generic prompts (no language-specific prompt files for Swift/Unity/Rust/etc.) -- the task description carries enough context. The Godot-specific parts of prompts are ignored for non-Godot projects.
 
-Failure → `_spawn_validation_bug_task()` creates a priority-100 bug task.
+Failure → `_spawn_validation_bug_task()` creates a bug task (priority 100 at the first level, decaying to 70 for nested ones; see "Validation bug task reparenting"). Errors that say the controller itself is misconfigured (for example no Godot binary) go through `_handle_task_failure()` instead of spawning a bug.
 
 ## Auto-QA
 
-After every `QA_AUTO_THRESHOLD` (default: 8) successful task completions on a Godot project, `_finish_agent()` automatically creates a `qa` task (priority 75). Detection uses `project.godot` presence -- Python/other projects are never auto-QA'd. Won't double-spawn if a QA task is already pending or in-progress for that project.
+`auto_spawn_qa_task()` (`swarm/agent_auto_tasks.py`, called from `_finish_agent()`) counts successful completions per game project (`project_kind.is_game`: Godot or Unreal; other projects are never auto-QA'd). QA, audit and planning tasks, failed validations, continuations and legacy recovery tasks do not count. The threshold in effect is `agent_lifecycle.QA_AUTO_THRESHOLD` = 10: `api.py` does not pass a value to `agent_lifecycle.configure()`, so the module default applies, and `constants.QA_AUTO_THRESHOLD` (8) is not used here. There is no config key for it.
+
+It fires when the counter reaches the threshold, or earlier when the project has no open non-QA work left. It then:
+- does nothing if a QA task (any QA type) is already pending, in progress or failed;
+- waits (counter held at the threshold) while any bug task is pending or in progress, so QA does not race the fixes;
+- otherwise creates an `art_pass` (priority 60) and a `polish` (priority 60) task unless one is already queued, then a `harness_qa` task when `autoload/test_harness.gd` exists or a `qa` task otherwise (priority 75), chained art_pass → polish → QA and appended to the project HEAD.
+
+Projects in `auto_replan_projects` are skipped here; they get sprint QA from the auto-replan cycle instead.
 
 Cross-project auditing is handled by the **meta-auditor** meta-agent (`swarm/api_meta_auditor.py`) on a configurable schedule — not a per-completion threshold. Enable with `meta_auditor_*` config keys.
 
 ### QA Cycle Cap
 
-QA agents may requeue themselves after finding bugs (each requeue depends on the spawned bug tasks). To prevent infinite loops, `qa_requeue_self()` in `agent_runtime.py` tracks the current cycle (`QA_CYCLE`) and refuses to requeue once `QA_MAX_CYCLES` is reached (default: 3). On the final cycle, the agent writes `QA_REPORT.md` listing any remaining known issues instead of requeuing.
+QA agents may requeue themselves after finding bugs (each requeue depends on the spawned bug tasks and the project HEAD). To prevent infinite loops, `qa_requeue_self()` (alias `requeue_self()`) in `swarm/qa_tools.py` tracks the current cycle (`QA_CYCLE`) and refuses to requeue once the next cycle would pass `QA_MAX_CYCLES` (default: 3), returning `cycle_limit_reached`. On the final cycle the prompt (`prompts/qa.yaml`, `prompts/hybrid_qa.yaml`) tells the agent not to call `requeue_self` and to write `QA_REPORT.md` listing any remaining known issues instead.
 
 - `QA_CYCLE` is stored in task `metadata.qa_cycle` and incremented each requeue
-- `QA_MAX_CYCLES` is read from `config.json` (`qa_max_cycles`, default 3) at wrapper generation time
+- `QA_MAX_CYCLES` is read from `config.json` (`qa_max_cycles`, default 3) at wrapper generation time (`generate_task_script` in `swarm_runner.py`)
 - Configurable live via `POST /api/qa-max-cycles` or the **QA cycles max** input in the dashboard spawn bar
 - The QA prompt displays the current cycle and warns the agent on its final cycle
 
@@ -951,15 +993,15 @@ When QA finds multiple bugs, it performs **file ownership analysis** before crea
 2. Chains any two bugs that share a file (second depends on first) -- prevents merge conflicts from parallel agents
 3. Applies system-level grouping as a secondary check (same-system bugs chained even if different files)
 
-This mirrors the dependency analysis in `project_plan.yaml`.
+This is prompt guidance (STEP A in `prompts/qa.yaml`), not controller logic, and mirrors the file ownership analysis in `project_plan.yaml` and `plan.yaml`.
 
 ## Loop Stall Detection
 
-`agent_runtime.main()` tracks the last 3 single-tool-call loops in `_stall_deque`. If all 3 are identical (same tool + same args), a redirect message is injected into the conversation before the next LLM call and the deque is cleared. Only fires once per stall; suppressed if a wrap-up warning is already active.
+`StallDetector` (`swarm/agent_loop_helpers.py`) keeps the last 3 loops that made a single tool call. If all 3 are identical (same tool + same args), `StallDetector.injected_message()` (a redirect telling the agent to try a fundamentally different approach) is added to the conversation before the next LLM call and the window is cleared, so it fires once per stall. The legacy loop in `agent_runtime.main()` and the work phase (`swarm/phases/work.py`) both use it; the legacy loop skips it while a wrap-up warning is active.
 
 ## Token Tracking
 
-`call_llm()` returns `(text: str, tokens: dict)`. `main()` accumulates `total_input_tokens` / `total_output_tokens` and writes them to `data/agent_<task_id>_tokens.json` on exit. `_finish_agent()` reads this file, stores the values in the `agents` DB table (`input_tokens`, `output_tokens` columns), and deletes the file. Dashboard displays per-agent token counts and a project-level total.
+`call_llm()` (`swarm/llm_utils.py`) returns the reply text, a token dict and any thinking blocks. `main()` accumulates input, output, cache-read and cache-write tokens and writes them to `data/agent_<task_id>_tokens.json` after each call (so the dashboard sees live counts) and again on exit, with the loop count, provider and model. `_finish_agent()` reads this file (`swarm/agent_finish.py`), stores the values on the agent row (`input_tokens`, `output_tokens` and the cache columns), and deletes the file. Dashboard displays per-agent token counts and a project-level total.
 
 ## QA Agent
 
@@ -967,10 +1009,10 @@ QA tasks (`type: "qa"`) launch a vision-capable agent that:
 1. Launches the game via `launch_game()`
 2. Reads `GAME_DESIGN.md` to derive a test plan
 3. Interacts with the game using screenshots + `vision_query` + `click_element`
-4. Reads live state from the in-game `StateServer` (TCP port 11009) via `get_game_state()`
-5. Creates bug tasks for every deviation from the design doc, then requeuing itself via `requeue_self()`
+4. Reads live state from the in-game `StateServer` via `get_game_state()`
+5. Creates bug tasks for every deviation from the design doc, then requeues itself via `requeue_self()`
 
-The `StateServer` autoload (`autoload/state_server.gd`) must be present in the Godot project and registered in `project.godot`. It listens on port 11009.
+The `StateServer` autoload (`autoload/state_server.gd`) must be present in the Godot project and registered in `project.godot`. It listens on port 11009 by default; `-- --state-port N` on the game's command line (or the `STATE_PORT` env var) moves it. `launch_game()` picks a free port pair per game in 11009-11209 (`_find_free_port_pair` in `swarm/qa_tools.py`) so agents' games do not collide. The server only starts in debug/editor/headless runs, never in an exported release build.
 
 Vision tools live in `swarm/qa_tools.py` and `swarm/vision.py`. The vision backend is configured via `vision_provider` and `vision_providers` in `config.json`.
 
@@ -980,18 +1022,25 @@ Vision tools live in `swarm/qa_tools.py` and `swarm/vision.py`. The vision backe
 |---------|----------|
 | `{"command":"state"}` | Full game state (see shape below) |
 | `{"command":"screenshot_b64"}` | `{"image_base64":"<png>"}` |
-| `{"command":"input","type":"click","x":N,"y":N}` | Inject mouse click |
+| `{"command":"input","type":"click","x":N,"y":N}` | Inject mouse click. Other `type`s: `move`, `right_click`, `double_click`, `drag`, `scroll`, `key`, `key_combo`, `type` (text), `hold` |
 | `{"command":"input","type":"action","action":"ui_accept"}` | Inject Godot action |
+| `{"command":"play_macro","actions":[{"type":"hold","action":"move_right","duration":2.0},{"type":"wait","seconds":0.5}]}` | Replies `ok` at once, then plays the timed sequence in the game with no round-trips (`wait`, `hold`, `key`, `key_combo`, `click`, `right_click`, `drag`, `action`) |
 | `{"command":"press_button","id":"..."}` | Find button by node name **or `qa_label` metadata**, fire it. Fires even when the button is hidden or disabled; the reply then says so (`button_hidden` / `button_disabled`) |
-| `{"command":"a11y_tree"}` | Flat list of all visible interactive UI elements |
+| `{"command":"a11y_tree"}` | Flat list of all visible `Control` nodes |
 | `{"command":"persistent_press","action":"move_right"}` / `persistent_release` | Hold an input action (`Input.action_press`) until released -- for games that read `is_action_pressed` every physics frame. Unknown action: `{"error":"input action not found: ..."}` |
 | `{"command":"set_time_scale","scale":4.0}` | Run the game at `scale`× (clamped 0.1-10); reply `{"ok":true,"time_scale":<applied>}`. Sent by the playthrough kit's `--time-scale`, which uses the applied value (1.0× when a game's older StateServer does not know the command) |
+
+`screenshot_base64` is accepted as an alias of `screenshot_b64`. An unknown command replies `{"error":"unknown command: ..."}`. A bare connection with no command still returns `state`.
 
 ### StateServer `state` response shape
 
 ```json
 {
   "timestamp": 1712345678.0,
+  "paused": false,
+  "in_checkpoint": false,
+  "time_scale": 1.0,
+  "mouse_mode": "visible",
   "scene_tree": {
     "name": "Main", "type": "Node2D", "path": "/root/Main",
     "visible": true, "position": [0, 0],
@@ -1009,7 +1058,7 @@ Vision tools live in `swarm/qa_tools.py` and `swarm/vision.py`. The vision backe
 
 `scene_tree` is a **full node hierarchy** (not type counts). Every node has `name`, `type`, `path`. CanvasItem nodes add `visible`. Node2D adds `position` (global). Control nodes add `position` (local) and `bounds` (global rect `[x,y,w,h]`). Nodes tagged with `node.set_meta("qa_label", "start")` expose `qa_label`.
 
-`game_state` is populated only if the root scene implements `get_game_state() -> Dictionary`.
+`game_state` is filled from the first child of the root window (other than the StateServer itself) that implements `get_game_state() -> Dictionary`; otherwise it is `{}`. `mouse_mode` is one of `visible`, `hidden`, `captured`, `confined`, `confined_hidden` -- useful for spotting a title screen or captured cursor that blocks UI input.
 
 ### `a11y_tree` response shape
 
@@ -1022,19 +1071,19 @@ Vision tools live in `swarm/qa_tools.py` and `swarm/vision.py`. The vision backe
 }
 ```
 
-Roles: `button` (any BaseButton subclass), `label`, `input`, `progressbar`, `slider`, `listbox`, `widget`. Label priority: `qa_label` metadata → `node.text` → `node.name`.
+Every visible `Control` is listed. Roles: `button` (any BaseButton subclass), `label` (Label, RichTextLabel), `input` (LineEdit, TextEdit), `progressbar`, `slider`, `listbox` (ItemList), `widget` (anything else). Label priority: `qa_label` metadata → `node.text` → `node.name`.
 
 ### `click_element` grounding behaviour
 
 `click_element(image_path, element_description)` uses a **grounding-first** approach:
 1. Queries `a11y_tree` from StateServer
-2. Finds element by case-insensitive partial label match (checks both `label` and `qa_label`)
+2. Picks the best element with `match_a11y_element(..., mode="scored")` (`swarm/tools/observe_common.py`): case-insensitive weighted match on `label` and `qa_label` (exact match, substring, role bonus, token overlap)
 3. Presses it via `press_button` using the element's scene path -- **no VLM coordinate prediction**
-4. Falls back to color detection, then VLM coordinates only if StateServer is unavailable or element not found
+4. Falls back to color detection for common button words, then VLM coordinates, only if StateServer is unavailable, nothing matched or the press failed
 
 ### `vision_query` timeout
 
-`vision_query(image_path, question, model_tier="fast", timeout=30)` -- the `timeout` parameter (default 30s) caps the VLM call. Returns `{"ok": false, "error": "vision_query timed out after 30s"}` on timeout.
+`vision_query(image_path, question, model_tier="fast", timeout=120)` -- the `timeout` parameter (default 120s) caps the VLM call. `image_path` may also be a list of paths (for example from `screenshot_burst`). Returns `{"ok": false, "error": "vision_query timed out after <N>s"}` on timeout.
 
 ### StateServer click injection
 
@@ -1071,17 +1120,21 @@ A QA agent cannot tell "the game ignored my input" from "the harness never deliv
 
 ## Godot Project Templates
 
-Canonical Godot support files live in `templates/godot/`. Every new Godot project created by `project_create` should copy from here -- never write these from scratch.
+Canonical Godot support files live in `templates/godot/`. New Godot projects get them installed by `_bootstrap_godot_project_support()` (`swarm/api_wizard.py`), which the wizard and `POST /api/create-project-tasks` call through `_scaffold_project_repo()` -- never write these from scratch. `POST /api/projects/<name>/bootstrap` runs it non-destructively on an existing project (only fills in what is missing), and `GET /api/projects/<name>/godot-readiness` reports drift from the templates.
 
 ```
 templates/godot/
   autoload/
-    state_server.gd     -- TCP state/screenshot/input server for QA agents (port 11009)
-    test_harness.gd     -- Automated test harness for harness_qa agents
-  addons/gut/           -- GUT test framework (copy into new projects)
-  check_scripts.gd      -- Headless script validator (run with --headless --quit)
-  test/unit/            -- Example GUT test structure
+    state_server.gd       -- TCP state/screenshot/input server for QA agents (port 11009)
+    test_harness.gd       -- Automated test harness for harness_qa agents
+    analytics_reporter.gd -- Passive telemetry autoload (tier 1 always on, tier 2 opt-in)
+  check_scripts.gd        -- Headless script validator (run with --headless --script ... --quit)
+  export_presets.cfg, icon.svg
+  test/unit/              -- Example GUT test (copied into the game's test/ or tests/)
+  test/project.godot      -- only verifies the analytics autoload in this repo; never copied
 ```
+
+GUT itself is not in the repo: `swarm/godot_bootstrap.py` clones a pinned version (`GUT_VERSION`, v9.6.0) into `~/.cache/swarm-controller/gut/` once (`SWARM_GUT_CACHE_DIR` / `SWARM_GUT_SOURCE_DIR` override) and copies `addons/gut/` from there.
 
 ### Unreal templates
 
@@ -1093,7 +1146,7 @@ When a fix is applied to `state_server.gd` or `test_harness.gd` in any game proj
 
 This sync obligation extends beyond game projects: the `game-harness` research project (separate repo) consumes this same canonical protocol via its tooling in this repo's `tools/` directory (`tools/qa_probe.py`, `tools/game_harness.py`) rather than keeping its own copy — do not let a research project re-fork the Godot template the way it briefly did before 2026-09-11.
 
-When the template is updated, existing game projects need their local copies replaced. To sync all managed projects:
+When the template is updated, existing game projects need their local copies replaced. `sync_templates.py` overwrites `state_server.gd`, `test_harness.gd` and `analytics_reporter.gd` in every Godot project under `WORKSPACE` (plus `SWARM_TEMPLATE_SEARCH_ROOTS`) where they already exist and differ, and commits the change in each project. By hand, per project:
 ```bash
 cp templates/godot/autoload/state_server.gd /path/to/project/autoload/state_server.gd
 cp templates/godot/autoload/test_harness.gd /path/to/project/autoload/test_harness.gd
@@ -1112,9 +1165,9 @@ grep -rl "window_move_to_foreground\|grab_focus" /path/to/workspace --include="*
 3. Copying relevant assets into the project and wiring them up
 4. Verifying improvements with screenshots before committing
 
-Has full write access (unlike QA) -- commits and pushes changes. Uses vision tools from the QA pipeline. Focused on placeholder replacement, icon integration, UI polish, and asset wiring. Configure local asset paths outside this repo, for example in `config.json` or task-specific instructions.
+Has full write access (unlike QA) -- commits its changes; `TASK_COMPLETE` is only valid after a `git_commit()` of real asset or scene changes. The branch is merged and pushed by the controller like any other task (`push_after_merge`). Uses vision tools from the QA pipeline, with a 3-screenshot budget before it must change a file. Focused on placeholder replacement, icon integration, UI polish, and asset wiring.
 
-Configure your asset library paths in `config.json` or task-specific instructions. See `prompts/art_pass.yaml` for the expected structure.
+The asset library is `asset_library_paths` in `config.json` (folders outside this repo). It is rendered into the prompt (`prompts/art_pass.yaml`) as read-only: agents copy FROM it with `cp` and never edit or delete it. Auto-QA inserts an art pass before polish and QA; an art pass that exhausts its attempts soft-completes (see "Exhaustion → soft gate").
 
 ## RAG (Retrieval-Augmented Generation) -- Optional Experimental
 
@@ -1148,39 +1201,48 @@ Use the `godot_path` config key to set the exact binary path if `godot` is not o
 
 ## Auto-Replan
 
-When a project's task queue empties and it is listed in `auto_replan_projects` (config.json), `fill_slots()` automatically spawns a `project_plan` task. The planner reads `GAME_DESIGN.md` and the existing codebase, then creates a full dependency-ordered task set via the API.
+For projects listed in `auto_replan_projects` (config.json), `fill_slots()` runs a sprint cycle: queue empty → sprint QA → bugs fixed → queue empty → `project_plan` → next sprint.
 
-- Only fires for Godot projects (requires `project.godot` + `GAME_DESIGN.md`)
-- Only fires when auto mode is ON
+1. When the project has no tasks, `fill_slots()` creates a sprint QA task (`harness_qa` if `autoload/test_harness.gd` exists, else `qa`; priority 90).
+2. When that QA completes, `auto_handle_sprint_qa()` (`swarm/agent_auto_tasks.py`) marks the sprint QA done.
+3. The next time the project has no tasks, `fill_slots()` creates a `project_plan` task (priority 100). The planner reads `GAME_DESIGN.md` and the existing codebase, then creates 5-8 dependency-ordered tasks via the API.
+
+- Only fires for game projects (`project_kind.is_game`: Godot or Unreal) that have `GAME_DESIGN.md`
+- Only fires when auto mode is ON (the monitor calls `fill_slots()` only then) and not over quota
+- Auto-QA (`auto_spawn_qa_task`) skips these projects; the sprint QA replaces it
+- Known gap: "no tasks" is checked with `db.task_get_all(projects=...)`, which has no status filter, and finished tasks are never deleted from the tasks table. A project with any task row at all therefore never counts as empty -- and every registered project has at least its completed `<project>-genesis` HEAD task (`ensure_project_head`, also run at startup) -- so as written the automatic cycle does not start. Use the force-replan endpoint below.
 - Toggle via dashboard **♻ Auto** button per project, or `POST /api/auto-replan/<name>`
 - Read current state: `GET /api/auto-replan`
-- Force immediate replan: `POST /api/projects/<name>/replan`
+- Force immediate replan: `POST /api/projects/<name>/replan` (creates a priority-100 `project_plan` task)
 - Persisted in `config.json` as `auto_replan_projects: [...]`
 
 ## Rate Limit Mitigations (MiniMax)
 
 MiniMax rate limits are RPM-based (~50 req/min). Measures in place:
 
-- **Jitter** (`agent_runtime.py`): `time.sleep(random.uniform(0.5, 3.0))` before every LLM call -- spreads requests across the minute window
-- **Retry backoff**: 7 attempts with `[10, 30, 60, 120, 240]` second delays
-- **Context compaction**: when estimated conversation tokens exceed `COMPACT_TOKEN_THRESHOLD = 120_000` (~80k buffer before MiniMax's 200k window), the middle of the conversation is summarised via a separate LLM call, keeping only system prompt + 4-message tail. Prevents token bloat on long-running agents. Token estimate is `sum(len(content)) // 2` (2 chars/token approximation).
+- **Jitter** (`call_llm()` in `swarm/llm_utils.py`): `time.sleep(random.uniform(1.0, 6.0))` before every LLM call -- spreads requests across the minute window. Bounds come from the `LLM_JITTER_MIN` / `LLM_JITTER_MAX` env vars.
+- **Quota pre-call sleep**: for `minimax`, `_quota_sleep_if_needed()` reads `GET /api/quota` before each call and, at or above `QUOTA_SLEEP_THRESHOLD` (env, default 88%), polls every 60 s until the interval resets -- just below `quota_limit_percent` (90) so agents pause before the controller suspends spawning.
+- **Retry backoff**: 7 attempts with `[10, 30, 60, 120, 240]` second delays (the last delay repeats) on 429/529, stream errors, gateway errors and MiniMax 999 errors
+- **Context compaction** (`compact_conversation()` in `swarm/agent_loop_helpers.py`): when estimated conversation tokens exceed the threshold from `_get_compaction_threshold()` (`swarm/runtime_config.py`), the middle of the conversation is summarised via a separate LLM call. The system prompt, the first user message (the task, trimmed to 16k chars) and the last 4 messages are kept verbatim. Threshold = context window − max(12k, min(max output + 8k, window/4)), never below 60k; `project_plan` gets 12k more. For MiniMax (200k window, 32,768 max output) that is about 159k. Token estimate is `sum(len(content)) // 2` (2 chars/token approximation).
 - **Prompt caching**: MiniMax caches automatically at 512+ token threshold (90% cost discount on cache hits). No code changes needed. Cache hits logged as `[LLM] cache read=N write=N`.
-- **Thinking budget**: set to `0` by default -- MiniMax M2.7 reasons internally regardless; budget only controls whether thinking *blocks* appear in the response. Enabling it (5000+) massively increases output tokens and worsens rate limits.
-- **Fallback providers**: `fallback_providers` config allows automatic failover if the primary provider rate-limits or errors
+- **Thinking budget**: set to `0` by default (`thinking_budget` in the `minimax` provider entry) -- MiniMax models reason internally regardless; budget only controls whether thinking *blocks* appear in the response. Enabling it (5000+) massively increases output tokens and worsens rate limits.
+- **Fallback providers**: `fallback_providers` lists the providers `orchestrator.rotate_provider()` may switch an agent to (preferring one whose API key is set). An agent switches when a loopback provider (a local proxy) refuses connections twice, or after 3 empty replies in a row from a provider with no router phase (`EMPTY_REPLY_LIMIT`; with a router phase, the phase hint is dropped instead and the router's default backend answers). A 429 is retried with backoff, not failed over.
 
 ## Project Registry Persistence
 
-The project registry is in-memory and resets on server restart. `create_app()` runs a startup scan loop:
+The project registry is `SQLiteProjectRegistry` (`swarm/projects.py`), backed by the `projects` table in `data/swarm.db`, so it survives restarts. `create_app()` (`swarm/api.py`) still runs a startup loop over `managed_projects` so a project listed in `config.json` but never added through the API gets a row:
 
 ```python
-for proj in config.get("managed_projects", []):
-    if proj_path.exists() and not project_registry.get(proj):
-        project_registry.add_project(proj)
-        files = project_registry.scan_project_files(proj, exts, ignore)
-        project_registry.update_file_counts(proj, files)
+for _proj in config.get("managed_projects", []):
+    _proj_path = orchestrator.WORKSPACE / _proj
+    if _proj_path.exists() and not project_registry.get(_proj):
+        project_registry.add_project(_proj)
+        _files = project_registry.scan_project_files(_proj, _startup_exts, _startup_ignore)
+        project_registry.update_file_counts(_proj, _files)
+    # then: ensure a genesis HEAD task, and set managed=True on the row
 ```
 
-This ensures all managed projects always appear in the dashboard after a restart, even if they were never explicitly added via the API.
+The same loop gives every registered project a HEAD task (`ensure_project_head`, which creates a completed `<project>-genesis` anchor when none exists) and marks the row managed. This ensures all managed projects always appear in the dashboard after a restart.
 
 ## Unified Chat
 
@@ -1190,13 +1252,13 @@ This ensures all managed projects always appear in the dashboard after a restart
 
 Sessions are persisted at `data/chat_sessions/_global/<id>.jsonl` (global) or `data/chat_sessions/<project>/<id>.jsonl` (project scope). 7-day TTL.
 
-**Two-tier memory** is injected into every session:
-- Swarm-level: `data/SWARM_KNOWLEDGE.md` (write via `write_swarm_memory` tool)
+**Two-tier memory** is injected into every session (`_load_unified_memory`):
+- Swarm-level: `data/SWARM_KNOWLEDGE.md` (human/chat-authored; write via `write_swarm_memory` tool), plus `data/gardener_patterns.md` as a separate section (the Gardener's view of `data/swarm_knowledge.jsonl`, never written by chat)
 - Project-level: `data/project_knowledge/<project>.md` (write via `write_project_memory` tool)
 
-**Catastrophic action prevention**: `delete_task` and `kill_agent` require a confirm token. Destructive shell patterns (`rm -rf`, `DROP TABLE`, etc.) are hard-blocked server-side.
+**Catastrophic action prevention**: `delete_task` and `kill_agent` first return a challenge; the call only runs when re-sent with its single-use `confirm_token`, which expires after 60 s. Destructive shell patterns (`_UNIFIED_HARD_BLOCKED`: `rm -rf /`, `rm -rf ~`, `git push --force`, `sudo rm`, `mkfs`, `dd if=`, `DROP TABLE`, `TRUNCATE TABLE`, etc.) are hard-blocked server-side.
 
-**Session compaction**: conversations exceeding ~80k estimated tokens are automatically summarized (middle messages replaced by a summary, system prompt + last 4 messages preserved).
+**Session compaction**: conversations exceeding 80k estimated tokens (`_COMPACT_TOKEN_THRESHOLD`) are automatically summarized: the first 2 messages and the last 4 are kept verbatim and the middle is replaced by a summary.
 
 **Emergency stop**: `POST /api/unified-chat/<session_id>/stop` sets a threading.Event that halts the tool loop between tool calls. Escape key triggers this from the dashboard.
 
@@ -1204,15 +1266,17 @@ Sessions are persisted at `data/chat_sessions/_global/<id>.jsonl` (global) or `d
 
 ## Project Creation Wizard
 
-`POST /api/wizard/plan` -- given a project name, type, and description, returns a plan object containing:
-- A proposed git repo structure
-- A task DAG (list of tasks with `depends_on` indices)
-- Bootstrap scaffold steps
+`POST /api/wizard/imagine` -- asks the LLM to invent a project concept for a type (`godot`, `xogot`, `python`, `typescript`, `unreal`, other), with an optional `hint`.
 
-`POST /api/wizard/create` -- executes a plan:
-1. Creates the git repo and pushes to Gitea
-2. Installs canonical Godot bootstrap scaffolding from templates
-3. Seeds the task DAG via `/api/tasks/batch`
-4. Registers the project with the swarm
+`POST /api/wizard/plan` -- given `project_name`, `project_type` and `description` (optional `min_tasks`/`max_tasks`, default 10/80), asks the LLM for a task list and returns `{"tasks": [...], "estimated_tokens", "estimate_detail"}`. Each task carries `depends_on` indices into the list.
+
+`POST /api/wizard/create` -- executes a plan (`project_name`, `project_type`, `notes`, `tasks`):
+1. Generates the design doc (an LLM-written game design for Godot/Unreal, a project brief otherwise) and, for Godot, a closure spec (`PROJECT_CLOSURE.md`). The doc is written as `PROJECT_BRIEF.md` for Python and `GAME_DESIGN.md` for every other type
+2. Scaffolds the repo (`_scaffold_project_repo`): `git init`, canonical Godot bootstrap from `templates/godot/` (or the Unreal template, or a Python skeleton), first commit; a Gitea repo is created and pushed only when `disable_remote_repo` is false and the `gitea_*` keys are set
+3. Registers the project (managed, persisted to `managed_projects` in `config.json`) and ensures its genesis HEAD task
+4. Resolves each task's `depends_on` indices (or explicit IDs) to generated IDs `<project>-t<n>-<hex>`, appends the sprint-close chain for Godot projects (`_inject_sprint_close_chain`: art_pass → polish → qa/harness_qa → audit, after the plan's leaf tasks), anchors only the batch's root tasks to the HEAD (`anchor_project_batch_roots`) and writes the tasks straight to the DB
+5. Validates the created graph; on a cycle or validation error the whole project creation is rolled back
 
 DAG structure is preserved (not flattened to a genesis anchor) -- the full dependency graph is created as-is.
+
+`POST /api/create-project-tasks` (the chat "new project" flow, and the `swarm_create_project` MCP tool) does the same scaffold, registration, sprint-close chain and root anchoring, plus a closure proposal and up to `project_creation_retry_rounds` (default 2) LLM repair rounds for an invalid graph. Known gap: it only reads explicit `dependencies` IDs from each task. Integer `depends_on` indices are ignored, so a task list written with `depends_on` (as the MCP tool's docstring describes) ends up with every task depending only on the genesis HEAD.
