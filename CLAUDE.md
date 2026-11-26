@@ -48,11 +48,11 @@ echo "MINIMAX_API_KEY=your_key" > .env
 
 ```bash
 .venv/bin/python swarm_runner.py api        # API server + dashboard at http://localhost:5001
-.venv/bin/pytest                            # full test suite (excludes dashboard -- see below)
+.venv/bin/pytest                            # full test suite (includes the dashboard tests -- see below)
 .venv/bin/pytest tests/test_api.py          # single file
 .venv/bin/pytest tests/test_api.py::TestClass::test_name  # single test
 
-# Dashboard tests require Playwright browsers (one-time install):
+# Dashboard tests need Playwright browsers (one-time install):
 .venv/bin/playwright install chromium
 .venv/bin/pytest tests/test_dashboard.py
 ```
@@ -1193,9 +1193,17 @@ local vector index. It is opt-in and disabled by default. See
 
 ## Godot Validation Command
 
+Post-task validation writes its own temporary validator scripts into the worktree and runs them
+(`swarm/validation.py`; see "Post-task Validation" above):
+
 ```
-godot --headless --path <project_path> --script res://check_scripts.gd --quit
+godot --headless --path . --script res://_swarm_check.gd --quit        # every .gd loads
+godot --headless --path . --script res://_swarm_scene_check.gd --quit  # every scene loads
+godot --headless --path . --script res://_swarm_main_check.gd --quit   # the main scene starts
 ```
+
+The template's `check_scripts.gd` (`templates/godot/`) is for agents and operators to run by hand:
+`godot --headless --path <project_path> --script res://check_scripts.gd --quit`.
 
 Use the `godot_path` config key to set the exact binary path if `godot` is not on `PATH` (required on macOS where it is typically `/Applications/Godot.app/Contents/MacOS/Godot` or `/opt/homebrew/bin/godot`).
 
