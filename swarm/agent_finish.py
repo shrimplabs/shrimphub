@@ -132,6 +132,49 @@ def _active_worktree_handle(agent_id: str) -> tuple[Optional[str], Optional[str]
         return handle.get("worktree_path"), handle.get("worktree_branch")
 
 
+MUSE_REPORT_DIR = "research"
+
+
+def _muse_verification_problem(project_path, branch: str, task_id: Optional[str]) -> str:
+    """Why a verification branch cannot merge; "" when it may.
+
+    A muse verification run is read-only apart from its assigned findings file,
+    so the only acceptable delta is one nonempty ``research/<task_id>.md``.
+    Source edits, an absent or empty report and a symlink in the report's place
+    are refused before anything reaches main, and the work stays in the
+    worktree. A branch that cannot be inspected is refused too (fail closed).
+    """
+    if not task_id:
+        return "Verification task carries no assignment to check"
+    relative = f"{MUSE_REPORT_DIR}/{task_id}.md"
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=str(project_path),
+                              capture_output=True, text=True, timeout=30)
+
+    try:
+        changed = git("diff", "--name-only", "--no-renames", f"HEAD...{branch}", "--")
+        if changed.returncode:
+            return f"Cannot inspect branch {branch}"
+        files = changed.stdout.splitlines()
+        sources = [name for name in files if name != relative]
+        if sources:
+            return "Verification must not change sources: " + ", ".join(sources[:5])
+        if files != [relative]:
+            return f"{relative} is missing from the branch"
+        entry = git("ls-tree", branch, "--", relative)
+        if entry.returncode or not entry.stdout.startswith("100644 blob "):
+            return f"{relative} must be a regular file"
+        report = git("show", f"{branch}:{relative}")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return f"Cannot inspect branch {branch}"
+    if report.returncode:
+        return f"Cannot read {relative} from the branch"
+    if not report.stdout.strip():
+        return f"{relative} is empty"
+    return ""
+
+
 def _finish_worktree_phase(agent_id: str, success: bool, project: Optional[str],
                            task_id: Optional[str], wt_path_str: Optional[str],
                            wt_branch: Optional[str],
@@ -205,6 +248,17 @@ def _finish_worktree_phase(agent_id: str, success: bool, project: Optional[str],
                     validation_failed=True,
                     validation_error=_val_err,
                 )
+
+        # A verification may only deliver its assigned findings, and only the
+        # report reaches main: anything else would let a read-only check land
+        # code. Refused here, before the merge, so the worktree keeps the work.
+        _gate_task = _task_for_val_early or {}
+        if (_gate_task.get("type") == "research"
+                and (_gate_task.get("metadata") or {}).get("muse_verification")):
+            problem = _muse_verification_problem(project_path, wt_branch, task_id)
+            if problem:
+                print(f"[Swarm] Verification merge refused for {task_id}: {problem}")
+                return _WorktreeFinishResult(success=False)
 
         merged = worktree._merge_worktree_branch(
             project_path,
