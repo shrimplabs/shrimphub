@@ -25,6 +25,7 @@ import urllib.request as _ur
 from swarm.agent_token import agent_auth_headers
 from pathlib import Path
 from swarm import constants
+from swarm.validation_output import is_ignorable
 from swarm.agent_loop_helpers import ProgressMonitor, StallDetector, compact_conversation, build_wrap_up_message, spawn_continuation_task, project_is_unmanaged, record_attempt_notes, record_closing_summary  # noqa: E402
 from swarm.llm_utils import call_llm, parse_tool_calls, MCPClient  # noqa: E402
 from swarm import qa_tools  # noqa: E402
@@ -1437,7 +1438,10 @@ Say TASK_COMPLETE only when every .gd file outside ignored dirs is under {MAX_LI
                     _playthrough_validation_passed = True
                     log("Playthrough bot validation passed (exit 0)")
                 if combined.strip():
-                    _last_run_outputs.append(combined)
+                    _last_run_outputs.append("\n".join(
+                        line for line in combined.splitlines()
+                        if not is_ignorable(line, result.get("ok") is True)
+                    ))
                     # EXPERIMENT: track recurring errors for meta-investigation
                     if META_INVESTIGATION_ENABLED:
                         for line in combined.splitlines():
