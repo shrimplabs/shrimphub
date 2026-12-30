@@ -31,13 +31,31 @@ def _ms_to_iso(ms) -> str | None:
         return None
 
 
+def _interval_remaining_percent(row: dict):
+    """Percent REMAINING for the 5h interval, or None when the row carries no
+    usage at all. The new response has current_interval_remaining_percent; the
+    legacy one has only the counts, where current_interval_usage_count counts
+    what is left -- the same reading orchestrator.check_quota_limit uses."""
+    pct = row.get("current_interval_remaining_percent")
+    if pct is not None:
+        return pct
+    total = row.get("current_interval_total_count") or 0
+    remaining = row.get("current_interval_usage_count")
+    if total > 0 and remaining is not None and 0 <= remaining <= total:
+        return 100.0 * remaining / total
+    return None
+
+
 def minimax(get, key: str) -> dict:
     data = get("https://www.minimax.io/v1/api/openplatform/coding_plan/remains",
                headers={"Authorization": f"Bearer {key}"}).json()
     row = next((m for m in data.get("model_remains", []) if m.get("model_name") == "general"), None)
     if row is None:
         return {"error": "no 'general' row in the coding-plan response"}
-    windows = [_window("5h", 100 - row["current_interval_remaining_percent"], _ms_to_iso(row.get("end_time")))]
+    remaining = _interval_remaining_percent(row)
+    if remaining is None:
+        return {"error": "coding-plan row has no interval percent or counts"}
+    windows = [_window("5h", 100 - remaining, _ms_to_iso(row.get("end_time")))]
     if row.get("current_weekly_remaining_percent") is not None:
         windows.append(_window("weekly", 100 - row["current_weekly_remaining_percent"],
                                _ms_to_iso(row.get("weekly_end_time"))))
