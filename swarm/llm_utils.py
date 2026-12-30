@@ -807,6 +807,11 @@ def call_llm(sys_prompt: str, messages: list, provider: str | None = None):
         cache_read = cache_write = 0
         stream_complete = False
         _routed_model_logged = False
+        # Set when the provider's own finish signal says the reply was cut off at
+        # the token limit (Anthropic stop_reason=max_tokens, OpenAI
+        # finish_reason=length): the accumulated text is partial and must not be
+        # returned as a successful reply.
+        _truncated_reason = ""
 
         try:
           line_iter = iter(resp.iter_lines(chunk_size=8192))
@@ -850,6 +855,9 @@ def call_llm(sys_prompt: str, messages: list, provider: str | None = None):
                     chunk_text = delta.get("content") or delta.get("reasoning_content") or ""
                     if chunk_text:
                         text_parts.append(chunk_text)
+                    if choice.get("finish_reason") == "length":
+                        # Provider hit the token limit: partial text, not a finished answer.
+                        _truncated_reason = "finish_reason=length"
                 _usage = ev.get("usage") or {}
                 if _usage:
                     tokens["input"] = _usage.get("prompt_tokens", tokens.get("input", 0))
@@ -890,6 +898,10 @@ def call_llm(sys_prompt: str, messages: list, provider: str | None = None):
                         _thinking_blocks[idx]["signature"] = delta.get("signature", "")
 
             elif ev_type == "message_delta":
+                if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
+                    # Provider cut the reply off at max_tokens -- same hazard as a
+                    # dropped connection: the caller would take partial text as done.
+                    _truncated_reason = "stop_reason=max_tokens"
                 usage = ev.get("usage") or {}
                 tokens["output"] = usage.get("output_tokens", 0)
                 # MiniMax and the router's translated streams send 0 in
@@ -906,9 +918,16 @@ def call_llm(sys_prompt: str, messages: list, provider: str | None = None):
         # But if we got nothing at all, try to detect OpenAI streaming format by
         # checking if text_parts came from OpenAI chunks (handled in loop above via
         # the choices[].delta.content path which we add here):
-        # stream was cut off before message_stop arrived.  Returning partial content
-        # in this case is dangerous -- the caller may believe the task is done when
-        # in fact the model was mid-sentence.  We must report an error instead.
+        # stream was cut off before message_stop arrived, or the provider's own finish
+        # signal (stop_reason=max_tokens / finish_reason=length) says the reply was cut
+        # off at the token limit.  Returning partial content in this case is dangerous --
+        # the caller may believe the task is done when in fact the model was mid-sentence.
+        # We must report an error instead.
+        if _truncated_reason:
+            # Replaying the same prompt with the same limit can bill seven
+            # identical failures. Keep the receipt, discard all partial output.
+            tokens.update(cache_read=cache_read, cache_write=cache_write)
+            return f"Error: provider output limit ({_truncated_reason})", tokens, []
         if not stream_complete:
             return "Error: stream truncated before completion", {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}, []
         if cache_read or cache_write:
