@@ -18,6 +18,10 @@ def _is_loopback_base_url(base_url: str) -> bool:
         return False
     return host.lower() in {"localhost", "127.0.0.1", "::1"}
 
+_MCP_MAX_SKIPPED_LINES = 10
+_MCP_STOP_TIMEOUT = 5
+
+
 class MCPClient:
     """MCP client for connecting to external MCP servers (godot-mcp, etc.)."""
 
@@ -27,6 +31,64 @@ class MCPClient:
         self.processes: dict = {}
         self.request_id: int = 0
         self._initialized: set = set()
+
+    def _discard(self, name: str):
+        """Forget a server and tear its subprocess down for real.
+
+        terminate() alone leaves a zombie behind and keeps the pipes open, so
+        the child is reaped and escalated to kill() if it ignores SIGTERM.
+        """
+        proc = self.processes.pop(name, None)
+        self._initialized.discard(name)
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=_MCP_STOP_TIMEOUT)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=_MCP_STOP_TIMEOUT)
+            except Exception:
+                pass
+        for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None),
+                       getattr(proc, "stderr", None)):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    def _read_response(self, proc, req_id: int) -> dict:
+        """Return the result of the JSON-RPC response carrying ``req_id``.
+
+        Servers interleave notifications (a ``method`` and no ``id``) and can
+        answer an earlier request late, so the first stdout line is not
+        necessarily our reply. Non-response lines are skipped, up to a cap so a
+        chatty server cannot spin this loop forever.
+        """
+        for _ in range(_MCP_MAX_SKIPPED_LINES):
+            try:
+                resp_str = proc.stdout.readline()
+            except Exception as e:
+                return {"error": str(e)}
+            if not resp_str:
+                return {"error": "No response"}
+            try:
+                resp = json.loads(resp_str)
+            except Exception:
+                continue  # stdout noise (server logging), not JSON-RPC
+            if not isinstance(resp, dict):
+                continue
+            if "method" in resp or type(resp.get("id")) is not int or resp["id"] != req_id:
+                continue
+            if "result" not in resp and "error" not in resp:
+                continue
+            if "error" in resp:
+                return {"error": resp["error"]}
+            result = resp["result"]
+            return result if isinstance(result, dict) else {"error": "Invalid response"}
+        return {"error": "No matching response"}
 
     def start_server(self, name: str) -> bool:
         if name not in self.servers:
@@ -42,49 +104,60 @@ class MCPClient:
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 env=env,
                 cwd=self.cwd,
             )
-            self.processes[name] = proc
-            self.request_id += 1
-            req = {
-                "jsonrpc": "2.0",
-                "id": self.request_id,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "swarm-agent", "version": "1.0"},
-                },
-            }
-            proc.stdin.write(json.dumps(req) + "\n")
-            proc.stdin.flush()
-            proc.stdout.readline()  # consume init response
-            self._initialized.add(name)
-            return True
         except Exception:
             return False
+        self.processes[name] = proc
+        self.request_id += 1
+        req = {
+            "jsonrpc": "2.0",
+            "id": self.request_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "swarm-agent", "version": "1.0"},
+            },
+        }
+        try:
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+        except Exception:
+            self._discard(name)
+            return False
+        if "error" in self._read_response(proc, self.request_id):
+            self._discard(name)
+            return False
+        try:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            proc.stdin.flush()
+        except Exception:
+            self._discard(name)
+            return False
+        self._initialized.add(name)
+        return True
 
     def _send_request(self, server: str, method: str, params=None) -> dict:
         if server not in self.processes:
             return {"error": "Server not running"}
         proc = self.processes[server]
         self.request_id += 1
-        req = {"jsonrpc": "2.0", "id": self.request_id, "method": method, "params": params or {}}
+        req_id = self.request_id
+        req = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
         try:
             proc.stdin.write(json.dumps(req) + "\n")
             proc.stdin.flush()
-            resp_str = proc.stdout.readline()
-            if not resp_str:
-                return {"error": "No response"}
-            resp = json.loads(resp_str)
-            if "error" in resp:
-                return {"error": resp["error"]}
-            return resp.get("result", {})
         except Exception as e:
+            self._discard(server)  # broken pipe: the child is gone
             return {"error": str(e)}
+        result = self._read_response(proc, req_id)
+        if result.get("error") in ("No response", "No matching response"):
+            self._discard(server)
+        return result
 
     def list_tools(self, server: str) -> list:
         if server not in self.processes and not self.start_server(server):
@@ -108,11 +181,7 @@ class MCPClient:
 
     def stop_all(self):
         for name in list(self.processes.keys()):
-            try:
-                self.processes[name].terminate()
-            except Exception:
-                pass
-            del self.processes[name]
+            self._discard(name)
 
 
 
